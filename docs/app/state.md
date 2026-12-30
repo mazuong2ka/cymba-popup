@@ -1,0 +1,212 @@
+# State
+
+How the coordinator keeps each pair's state: the merge of AAP and BLE per pair, the
+snapshots and events it hands out, the BLE cache and its clock, and the lid. All of it
+is `podstate`; the reasons below come from bugs, each with its issue.
+
+## Per pair
+
+The coordinator merges AAP and BLE **per pair**, keyed by the pair's **real** MAC. An
+advertisement carries only a random address until it is identified
+([identification.md](identification.md)), so everything below runs after
+identification.
+
+**A link supersedes BLE for its own pair only** (`Inner::supersedes_ble`). A global
+pause, one link silencing BLE for everything, blanked out every other pair.
+
+**From the link's first battery packet, not from link-up** (#62). Hidden from link-up,
+the pair showed nothing until that packet came - about a second on one pair - and its
+GNOME Settings battery was withdrawn and exported again on every reconnect.
+
+### What a snapshot shows
+
+`Inner::snapshot` merges each pair's state from these:
+
+| Field | From |
+|---|---|
+| Levels, charging | The link's reading once it has one, else the cached advertisement |
+| In-ear | The link's ear state once it has both packets, else the cached advertisement: [in-ear.md](in-ear.md) |
+| Lid, connection state | The cached advertisement: AAP carries neither, as far as is known |
+| A pod out of the case | The cached advertisement, for a BLE reading alone: none over AAP, nor for a restored reading ([nearby.md](nearby.md#what-is-notified)) |
+| The host bytes 4-6 name ([protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#decrypted-format)) | The cached advertisement, for a BLE reading alone, as a pod out of the case ([nearby.md](nearby.md#when-the-pods-say-they-will-not-come)) |
+| Model, color | The identity the link holds, taken from the cached advertisement as the link comes up and refreshed by every one after, so it outlives the cache entry |
+| Noise mode, Conversation Awareness, speech level, the pods' name | The link alone: [noise-control.md](noise-control.md), [conversation-awareness.md](conversation-awareness.md), [names.md](names.md) |
+| Firmware version | `Inner::firmware_versions`, kept for the run: [firmware.md](firmware.md) |
+
+Beside the pairs' states, a snapshot says which pairs are on AAP, BlueZ's names, this
+computer's adapters' addresses ([nearby.md](nearby.md#when-the-pods-say-they-will-not-come)), and
+which pairs attachment has [attached](aap-links.md#which-pairs), linked or not. The window offers to connect only a pair
+that is neither ([ui.md](ui.md#the-connect-banner)).
+
+**The attached set is attachment's, replaced whole.** Only attachment reads BlueZ's
+connection state, and it tells the coordinator its set after every attach and detach
+(`Coordinator::set_attached`), as it tells BlueZ's names (`set_device_names`); each is
+broadcast under `inner`'s write lock. When attachment stops, its supervisors and their
+links go with it, and the set it told would stand for pairs nothing holds: so it is
+emptied then, and the attachment that starts over tells its own. The adapters'
+addresses are attachment's the same way (`set_adapter_addresses`): told after every
+change to the adapters, and unknown once it stops.
+
+**No primary pod.** Each pod advertises as itself and calls itself primary
+([protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#which-pod-sent-it)),
+so the advertisement's flag says only which pod was heard last. In a snapshot, every
+advertisement from the other pod of a pair on AAP broadcast a snapshot that differed in
+nothing else (#152).
+
+**AAP state goes with the link.** The link holds its reading, mode, settings, name and ear
+state (`Link`). Both `open_aap` and `disconnect_aap` broadcast, and disconnect drops all
+of the pair's AAP state but the firmware version: kept, a stale reading would go on
+looking exact. A mode kept apart from the link once showed the last session's mode after
+a reconnect (1fa1632), though it may have been changed from a phone meanwhile.
+
+## Snapshots
+
+`Coordinator::subscribe` returns a `watch::Receiver`: one latest-wins value that every
+consumer sees.
+
+- **No consumer competes for a snapshot.** The window, the tray, attachment and the
+  notifiers each see the same latest one.
+- **A slow consumer skips** the snapshots it missed instead of queueing them. Queues per
+  consumer, unbounded, grew without limit under an advertisement flood.
+- **Sending never waits for a consumer** to take the snapshot, so a slow one stalls no
+  read loop. Only an open `borrow()` holds a send up (below).
+- **Marked changed** as it is handed out, so the current state arrives at once. Otherwise
+  the window came up blank until the first advertisement.
+
+**Never hold `borrow()` across an await.** The borrow is a read lock, and every broadcast
+waits for it while holding `inner`'s write lock. A borrow held across an await stalls the
+whole coordinator; one held while awaiting the coordinator deadlocks. Clone what is
+needed out of it first.
+
+**Sent under the lock it was changed under** (#88). `broadcast(&inner)` takes the state
+while the write guard is live, never a snapshot built earlier. Sent after the guard was
+dropped, an update in between could send a newer snapshot first, and the older one landed
+last and stayed on show. `send_replace` never awaits, so holding `inner` across it is
+safe. Every change to `Inner` that changes what a snapshot shows broadcasts.
+
+**An advertisement of a pair whose link has a reading broadcasts only what it changes.**
+`supersedes_ble` holds, so the reading on show is the link's: the advertisement is
+cached, and broadcast only when it tells the link the pair's model, changes what the
+snapshot takes from the advertisement ([What a snapshot shows](#what-a-snapshot-shows)),
+or comes with a prune.
+
+The window draws at most once per `RENDER_INTERVAL`: [ui.md](ui.md#updates-come-from-snapshots).
+
+## Events
+
+Three consumers need every change, not the latest state: the volume needs every speech
+level, the media pause every change of a pod's place, and the microphone every link
+coming up and going. A short stretch of speech's
+`01` could be gone from the watch before a consumer looked. So these go out as events,
+in order, on a channel per consumer:
+
+| Events | Read by | Document |
+|---|---|---|
+| `SpeechEvent` (`Coordinator::speech_events`): each level, and the link coming up and going | `volume::Volume` | [volume.md](volume.md), [conversation-awareness.md](conversation-awareness.md) |
+| `EarEvent` (`Coordinator::ear_events`): each pod's place, and the link coming up and going | `media::Media` | [media-pause.md](media-pause.md), [in-ear.md](in-ear.md) |
+| `MicEvent` (`Coordinator::mic_events`): the pods' answer to the microphone's start and stop, and the link coming up and going | `mic::Mic` | [mic.md](mic.md#when-the-microphone-runs) |
+
+**The microphone's audio is no event of this kind.** Some 33 packets a second while it
+runs, it goes to one consumer (`Coordinator::mic_audio`) over a bounded channel, never
+waited for: one that does not fit is dropped and counted. That consumer is a std mutex
+beside `inner` too, taken alone, never under `inner` and never across an await
+([mic.md](mic.md#the-audio)).
+
+- **Between the link's coming up and its going.** The consumers of each kind are a std
+  mutex beside `inner`. It is taken under `inner`'s write lock to tell an event, so a
+  link's events come between its `LinkUp` and its `LinkGone`, and alone to register a
+  consumer. It is never held across an await.
+- **Before the snapshot that shows them.** An ear event is told under the write lock, ahead
+  of the broadcast of the same change.
+
+## The BLE cache
+
+BLE is cached, AAP never is, but for the firmware version.
+
+- **The last advertisement per pair** (`Inner::ble`), the connected pair's too, kept
+  underneath its link. When the link goes, the pair falls back to it at once, rather than
+  going blank until it next advertises - which, with the lid closed, can be a long wait.
+- **Kept for `BLE_CACHE_TTL`** (#169), a day: a pair in a closed case says nothing, and
+  its last levels are still a hint of how charged it was. Each reading carries `last_seen`
+  for the window.
+- **Pruned on a clock.** `expiry_task` prunes each minute: with no pair in range, no
+  advertisement ever arrives to trigger a prune.
+- **Bounded by the keys.** Only identified advertisements are kept, keyed by real MAC, so
+  the map holds at most one entry per stored key: [identification.md](identification.md).
+- **Kept across a relaunch** (#170): [readings.md](readings.md).
+
+### The wall clock
+
+The cache's ages are on the wall clock (`SystemTime`, `podstate::age`), never `Instant`.
+
+- `Instant` is `CLOCK_MONOTONIC`, which does not count a suspend
+  ([protocol/linux/clocks.md](../protocol/linux/clocks.md)). A reading from before a
+  night's suspend read "30 min ago" the next morning, and expired hours late.
+- A time kept across a relaunch has to mean something to the next run.
+- **A reading heard after now** - the clock set back - has no age. It goes at the next
+  prune and on load, and is never fresh for a notification.
+
+Every other `Instant` - AAP, ear, noise, volume, media - stays one.
+
+## The lid
+
+How the pods report the lid, and which pod's advertisement carries it:
+[protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#byte-6-lid-state).
+
+The parser reads the lid from byte 6 bit 3 only while status bit 6 or bit 2 puts a pod
+in the case, and reports no lid otherwise. Bit 2 has an exception that is open
+([protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#open-questions)). It does not read byte 6's high nibble.
+
+**Both pods advertise, so one advertisement never wholly replaces the lid.** Replaced
+wholesale, the lid blinked between open and unknown several times a second with one pod
+worn.
+
+| The advertisement | The lid |
+|---|---|
+| Reports a lid | Taken |
+| Reports none, status bit 4 set | The cached lid is kept |
+| Reports none, status bit 4 clear | No lid |
+
+The parser reports bit 4 as `pod_in_open_case` and stays stateless;
+`Coordinator::handle_advertisement` does the keeping. Which pods set bit 4, and when it
+is clear with a pod in the case:
+[protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#byte-3-status-byte).
+One such case is a worn pod whose partner is in the closed case: its advertisement
+clears a closed lid ([Hardware checks](#hardware-checks)).
+
+A closed lid stays on show while the app runs, until the pods advertise again, for up to
+`BLE_CACHE_TTL`. A relaunch does not keep it: [readings.md](readings.md#what-is-kept).
+
+### Live openings
+
+`Coordinator::handle_scan` keeps the origin of each advertisement. The
+scanner labels only recent manufacturer-data signals from the current BlueZ
+owner. A DeviceFound property readback may be cached, so its values still feed
+the main window but cannot open or refresh a card. The per-address scanner
+queue retains one earlier differing explicit lid report across a burst.
+Both payloads go through the same identification checks.
+
+After identification and before carrying any cached lid forward, `lid::Lids`
+records each pair's latest explicit lid separately from the freshest levels.
+This handles a worn pod's newer battery report arriving before its partner's
+lid signal. The GTK watch holds a single current opening with a start time
+that changes across a rapid close and reopen. A later pair can replace it.
+
+A new BlueZ owner or an opening after sleep can re-arm the detector. For a
+missing close it also re-arms on the next explicit open after 180 seconds
+without an explicit lid. This is a heuristic based on the [unchanged
+payload intervals](../protocol/ble/proximity-pairing.md#update-frequency).
+A shorter reopen may be missed and a longer silence with the lid open may
+cause a repeat. No timer or extra discovery is involved.
+
+## Hardware checks
+
+- **A closed lid with one pod worn:** wear one pod, put the other in the case and close
+  the lid, and wait until the pod in the case stops advertising
+  ([protocol/ble/proximity-pairing.md](../protocol/ble/proximity-pairing.md#update-frequency)).
+  Does the window drop the closed lid to unknown, as the code reads the worn pod's bit 4
+  clear? The fake sets bit 4 there, so the pipeline tests cannot show it.
+
+Two pairs on AAP at once ran on hardware (a Pro 3 and a Pro 2 (USB-C),
+2026-10-26, PR #121). The snapshot order (#88) and the advertisement flood have run in
+the pipeline tests only.

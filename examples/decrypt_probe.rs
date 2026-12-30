@@ -1,0 +1,71 @@
+//! Decrypts captured advertisements with each stored key and, for those the
+//! app's suffix rule accepts, prints the plaintext and what the old magic-byte
+//! check would have said.
+//!
+//! Usage: cargo run --example decrypt_probe
+
+use cymba::ble::decrypt::decrypt_raw;
+use cymba::ble::matches_device;
+use cymba::hex;
+use cymba::keystore::Keystore;
+
+/// Payloads captured from the running app. Bytes 1-2 are the product ID,
+/// little-endian.
+const CAPTURED: &[&str] = &[
+    // AirPods Pro 3 (product ID 0x2027)
+    "01 27 20 05 66 f3 51 00 00 3e e1 09 50 3d e9 16 6e 44 f2 82 f3 d3 82 28 95",
+    "01 27 20 14 77 f5 59 00 00 12 d1 88 e9 8b bd c8 6f 14 78 ed cd 5e 52 7d c7",
+    // AirPods Pro 3, both pods worn: bytes 7-9 of the plaintext read 00 00 00
+    // instead of the MAC suffix, as they do unless both pods are in the case.
+    "01 27 20 0b 78 8f 11 00 04 4d 34 49 4e ba 6f 1b 09 c6 65 ed 3c ba 4a 63 26",
+    // AirPods Pro Gen 2, USB-C (product ID 0x2024)
+    "01 24 20 25 aa f1 51 00 00 46 0e 45 fc cf ae 4e ff f6 70 ff 14 46 bd 19 ff",
+    "01 24 20 25 aa f1 51 00 00 4f cb 61 56 ef 4a f9 64 bd 4d f2 e5 f1 e2 58 c0",
+    "01 24 20 34 aa f1 51 00 00 92 f3 36 1d bd da 42 5c b3 2e da 0c 35 b2 0a 7f",
+];
+
+fn bytes(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).unwrap())
+        .collect()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = Keystore::new()?.load()?;
+    println!("stored keys: {:?}\n", keys.keys().collect::<Vec<_>>());
+
+    for (mac, pair) in &keys {
+        let key = &pair.enc_key;
+        println!("=== key for {mac} ({} bytes) ===", key.len());
+
+        for raw in CAPTURED {
+            let payload = bytes(raw);
+            let ct = &payload[9..25];
+            let pt = decrypt_raw(ct, key)?;
+
+            let magic_ok = (pt[0] & 0xF0) == 0 && pt[4] == 0x2D;
+            // The library's rule, so the probe cannot disagree with the app about
+            // what counts as a match - including the zeroed suffix of pods out of
+            // the case, which an inline suffix comparison would silently skip.
+            if !matches_device(&pt, *mac) {
+                continue;
+            }
+            println!(
+                "  ct[0..4]={:02x?} -> pt={} | byte0={:02x} byte4={:02x} magic={}",
+                &ct[..4],
+                hex(&pt),
+                pt[0],
+                pt[4],
+                if magic_ok { "OK" } else { "FAIL" }
+            );
+            println!(
+                "     as batteries: b1={} b2={} b3={} (valid if <=100 after masking bit7)",
+                pt[1] & 0x7F,
+                pt[2] & 0x7F,
+                pt[3] & 0x7F
+            );
+        }
+        println!();
+    }
+    Ok(())
+}

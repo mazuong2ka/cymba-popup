@@ -1,0 +1,110 @@
+[package]
+name = "cymba"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "cymba"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cymba"
+path = "src/main.rs"
+
+# The fake world of the test harness (#72). Built only with the feature, so
+# release builds - which have none - leave it out.
+[[bin]]
+name = "fakepods"
+path = "src/bin/fakepods.rs"
+required-features = ["harness"]
+
+# The pipeline against the fake world (#73). Built only with the feature it
+# runs on.
+[[test]]
+name = "pipeline"
+path = "tests/pipeline.rs"
+required-features = ["harness"]
+
+[dependencies]
+# UI
+gtk = { package = "gtk4", version = "0.11", features = ["v4_4"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+
+# Async runtime + plumbing
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }
+async-channel = "2"
+futures-util = "0.3"
+
+# Bluetooth: L2CAP sockets only - no D-Bus stack pulled in (see default-features)
+bluer = { version = "0.17", default-features = false, features = ["l2cap"] }
+# SO_ERROR on an L2CAP socket, which bluer does not offer (#136); bluer uses it too
+libc = "0.2"
+
+# D-Bus: BlueZ scanning + BatteryProvider1
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# System tray (StatusNotifierItem)
+ksni = "0.3"
+
+# Crypto + storage
+aes = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+dirs = "7"
+
+# Diagnostics
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The microphone over AAP (#209), behind the `mic` feature: PipeWire, and
+# libavcodec loaded once the switch is first turned on (docs/app/mic.md).
+pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
+libloading = { version = "0.8", optional = true }
+
+# Test harness: AAP over a Unix socket, for a fake to answer (#68)
+tokio-seqpacket = { version = "0.9", optional = true }
+# Test harness: a directory for a private bus's socket (#72)
+tempfile = { version = "3", optional = true }
+
+[features]
+# The microphone over AAP (#209), on by default. Without it the Preferences
+# switch says the build has no microphone support.
+default = ["mic"]
+mic = ["dep:pipewire", "dep:libloading"]
+# Test harness hooks: a fake BlueZ, fake AirPods and UI automation (#74).
+# Debug builds only - src/lib.rs refuses a release build with it.
+harness = ["dep:tokio-seqpacket", "dep:tempfile"]
+
+[build-dependencies]
+glib-build-tools = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+# Paused time, for tests that wait on tokio's clock
+tokio = { version = "1", features = ["test-util"] }
+
+# Lints for every target. Unsafe code is denied, so a new block has to be
+# allowed on purpose, beside the reason it needs it. A stray dbg! warns, and
+# so fails CI, which runs clippy with -D warnings.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+
+# Line tables only in debug and test builds: a backtrace still names file and
+# line, but the binaries are much smaller and link faster - and the tests are
+# built twice, with and without the harness.
+[profile.dev]
+debug = "line-tables-only"
+
+# One codegen unit and thin LTO make the release binary smaller and faster,
+# for a slower release build.
+[profile.release]
+lto = "thin"
+codegen-units = 1

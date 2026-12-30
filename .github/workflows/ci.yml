@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        run: |
+          curl -fsSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm gitleaks.tar.gz
+      # Full history: a secret removed in a later commit is still published.
+      - run: gitleaks git --redact --no-banner --verbose .
+
+  links:
+    name: Links
+    runs-on: ubuntu-24.04
+    env:
+      LYCHEE_VERSION: 0.24.2
+      LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install lychee
+        run: |
+          curl -fsSL -o lychee.tar.gz \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VERSION}/lychee-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${LYCHEE_SHA256}  lychee.tar.gz" | sha256sum -c -
+          tar -xzf lychee.tar.gz -C /usr/local/bin --strip-components=1 \
+            lychee-x86_64-unknown-linux-gnu/lychee
+          rm lychee.tar.gz
+      # Links to files and headings in the repository only: --offline skips every
+      # http(s) link, so the job never fails on another site's outage. Without
+      # --root-dir a link starting with / fails too, as links are relative.
+      - run: >-
+          lychee --offline --include-fragments --no-progress --format detailed
+          README.md AGENTS.md 'docs/**/*.md' '.claude/**/*.md'
+
+  zizmor:
+    name: Workflow audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.30.1
+          advanced-security: false
+
+  deny:
+    name: Dependency check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.20.2
+      - run: make deny
+
+  sbom:
+    name: SBOM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-cyclonedx@0.5.9
+      - run: make sbom
+      # A single file, uploaded as is rather than zipped
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/sbom/cymba.cdx.json
+          archive: false
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PipeWire's headers and libclang for the microphone's source (#209):
+      # pipewire-sys generates its bindings with bindgen
+      - name: Install GTK4, libadwaita and PipeWire
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          libpipewire-0.3-dev libclang-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # A step, not a job: the job names are required checks of ruleset main-2
+      - run: cargo clippy --locked --all-targets --features harness -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PipeWire's headers and libclang for the microphone's source (#209);
+      # PipeWire's daemon and tools, which a test runs one of its own of, and
+      # FFmpeg's libavcodec, which a test opens the decoder from
+      - name: Install GTK4, libadwaita, PipeWire and libavcodec
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          libpipewire-0.3-dev libclang-dev pipewire-bin libspa-0.2-modules libavcodec60
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --all-targets --features harness
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # authenticates the Codecov upload (OIDC), so no token is stored
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PipeWire's headers and libclang for the microphone's source (#209);
+      # PipeWire's daemon and tools, which a test runs one of its own of, and
+      # FFmpeg's libavcodec, which a test opens the decoder from
+      - name: Install GTK4, libadwaita, PipeWire and libavcodec
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          libpipewire-0.3-dev libclang-dev pipewire-bin libspa-0.2-modules libavcodec60
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      # With the harness, so its tests count for the app code they run - the
+      # Unix-socket AAP link, and the pipeline tests (#73). The harness's own
+      # code is left out: the fake AirPods, BlueZ and world are test fixtures,
+      # fakepods runs them, and automation.rs serves a test interface, mostly
+      # GTK code CI has no display for.
+      - run: >-
+          cargo llvm-cov --locked --all-targets --features harness
+          --ignore-filename-regex '(src/harness/|src/ui/automation\.rs|src/bin/fakepods\.rs)'
+          --lcov --output-path lcov.info
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          files: lcov.info
+          disable_search: true
+          disable_telem: true
+
+  msrv:
+    name: MSRV (rust-version in Cargo.toml)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PipeWire's headers and libclang for the microphone's source (#209):
+      # pipewire-sys generates its bindings with bindgen
+      - name: Install GTK4, libadwaita and PipeWire
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          libpipewire-0.3-dev libclang-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.92"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --all-targets

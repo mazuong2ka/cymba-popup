@@ -17,9 +17,14 @@ use crate::podstate::{Coordinator, DataSource, Snapshot, age, lid::Opening};
 use crate::presence::Presence;
 use crate::settings::Saver;
 
-const WIDTH: i32 = 358;
-const HEIGHT: i32 = 108;
-const PAD: i32 = 20;
+const WIDTH: i32 = 384;
+const HEIGHT: i32 = 312;
+const PAD: i32 = 28;
+/// The close button's center, from the card's top and right edges.
+const CLOSE_INSET: i32 = 33;
+const CLOSE_RADIUS: f64 = 15.0;
+/// Between the card and the bottom of the work area.
+const MARGIN: i32 = 14;
 const DISMISS: Duration = Duration::from_millis(4700);
 const NOTIFICATION: &str = "case-popup";
 
@@ -126,7 +131,7 @@ impl Popup {
 
     fn redraw(&self) {
         if let Some(win) = self.window.borrow().as_ref() {
-            win.area.queue_draw();
+            win.redraw();
         } else if let (Some(app), Some(card)) = (&self.app, self.card.borrow().as_ref()) {
             app.send_notification(Some(NOTIFICATION), &card.notification());
         }
@@ -278,6 +283,7 @@ pub fn demo() -> glib::ExitCode {
         eprintln!("The popup demo needs a graphical session.");
         return glib::ExitCode::FAILURE;
     }
+    super::register_resources();
     let main = glib::MainLoop::new(None, false);
     let popup = Popup::new(None, Some(main.clone()));
     let mut card = Card {

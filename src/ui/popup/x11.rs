@@ -12,7 +12,7 @@ use gtk::gdk::ffi::{GdkDisplay, GdkMonitor, GdkRectangle, GdkSurface};
 use gtk::prelude::*;
 use gtk::{cairo, gdk};
 
-use super::{HEIGHT, PAD, WIDTH};
+use super::{HEIGHT, MARGIN, PAD, WIDTH};
 
 type Display = *mut c_void;
 type Window = c_ulong;
@@ -102,6 +102,8 @@ pub(super) struct Position {
     window: Window,
     x: i32,
     y: i32,
+    /// Whether the work area ends above the monitor does, at a panel.
+    pub(super) above_panel: bool,
 }
 
 impl Position {
@@ -122,18 +124,18 @@ impl Position {
         // SAFETY: this realized toplevel and its display are live on the
         // GTK thread. The primary monitor is borrowed from that display.
         // XChangeProperty with format 32 reads one native long per item.
-        let (display, window) = unsafe {
+        let (display, window, monitor) = unsafe {
             let monitor = (api.primary)(gdk);
-            if monitor.is_null() {
-                let first = display
+            let monitor = if monitor.is_null() {
+                display
                     .monitors()
                     .item(0)?
                     .downcast::<gdk::Monitor>()
-                    .ok()?;
-                (api.workarea)(first.as_ptr(), &mut area);
+                    .ok()?
             } else {
-                (api.workarea)(monitor, &mut area);
-            }
+                gtk::glib::translate::from_glib_none(monitor)
+            };
+            (api.workarea)(monitor.as_ptr(), &mut area);
             let display = (api.display)(gdk);
             let window = (api.xid)(raw);
             const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
@@ -161,8 +163,10 @@ impl Position {
                 (&raw const note).cast(),
                 1,
             );
-            (display, window)
+            (display, window, monitor)
         };
+        let bounds = monitor.geometry();
+        let above_panel = area.y + area.height < bounds.y() + bounds.height();
         // Let clicks in the transparent shadow reach the window below it.
         let card = cairo::RectangleInt::new(PAD, PAD, WIDTH, HEIGHT);
         surface.set_input_region(Some(&cairo::Region::create_rectangle(&card)));
@@ -171,8 +175,9 @@ impl Position {
             api,
             display,
             window,
-            x: area.x + area.width - WIDTH - 18 - PAD,
-            y: area.y + 18 - PAD,
+            x: area.x + (area.width - WIDTH) / 2 - PAD,
+            y: area.y + area.height - HEIGHT - MARGIN - PAD,
+            above_panel,
         })
     }
 
@@ -198,15 +203,15 @@ impl Position {
         }
     }
 
-    /// Workarea and animation offsets are logical pixels, XMoveWindow
-    /// takes device pixels. No window manager round trip on a frame.
-    pub(super) fn move_by(&self, dx: f64) {
+    /// Puts the window `dy` logical pixels below its place. XMoveWindow takes
+    /// device pixels. GDK's event source flushes the request.
+    pub(super) fn move_by(&self, dy: f64) {
         if self.surface.is_destroyed() {
             return;
         }
         let scale = self.surface.scale_factor();
-        let x = (self.x + dx.round() as i32) * scale;
-        let y = self.y * scale;
+        let x = self.x * scale;
+        let y = ((f64::from(self.y) + dy) * f64::from(scale)).round() as i32;
         // SAFETY: the same live GDK surface still owns this XID and keeps
         // its display alive. All calls are on its GTK thread.
         unsafe { (self.api.move_window)(self.display, self.window, x, y) };

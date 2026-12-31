@@ -31,6 +31,10 @@ required-features = ["harness"]
 # UI
 gtk = { package = "gtk4", version = "0.11", features = ["v4_4"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+# The case popup's text: Cairo's own text calls reach neither a variable font's
+# optical size nor the weights between normal and bold
+pango = { version = "0.22", features = ["v1_44"] }
+pangocairo = "0.22"
 
 # Async runtime + plumbing
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }

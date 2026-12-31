@@ -1730,8 +1730,9 @@ impl Coordinator {
         let now = SystemTime::now();
         // Even when AAP owns the battery reading, the lid is BLE only.
         if let Some(signal) = signal {
-            self.lids
-                .send_if_modified(|lids| lids.observe(real_mac, &signal, &state, slept, now));
+            self.lids.send_if_modified(|lids| {
+                lids.observe(real_mac, &signal, &state, data.pod_in_open_case, slept, now)
+            });
         }
         // An advertisement with no lid but status bit 4 set keeps the lid the
         // device last reported. The worn pod's in the first #71 capture was one,
@@ -3624,6 +3625,8 @@ mod tests {
             .await;
         let mut data = advertisement_with_left(97);
         data.lid_open = Some(true);
+        data.both_in_case = true;
+        data.pod_in_open_case = true;
         let mut scan = Advertisement {
             data,
             ble_mac: BLE_MAC,
@@ -3631,12 +3634,35 @@ mod tests {
         };
         known.handle_scan(scan.clone(), None).await;
         assert!(known.lids.borrow().active.is_none(), "property readback");
-        scan.signal = Some(Signal {
-            received: SystemTime::now(),
-            owner: ":1.2".into(),
-        });
+        let now = SystemTime::now();
+        let report = |ms| {
+            Some(Signal {
+                received: now - Duration::from_millis(ms),
+                owner: ":1.2".into(),
+            })
+        };
+        scan.signal = report(500);
+        unknown.handle_scan(scan.clone(), None).await;
+        scan.signal = report(400);
         unknown.handle_scan(scan.clone(), None).await;
         assert!(unknown.lids.borrow().active.is_none());
+
+        // Both pods docked, with a live AAP connection. A closed report wins
+        // even if the open-case flag lingers. A lone glitch cannot show a card.
+        for (ms, open, flag) in [
+            (500, false, true),
+            (400, true, true),
+            (300, false, true),
+            (200, true, false),
+            (100, true, true),
+        ] {
+            scan.data.lid_open = Some(open);
+            scan.data.pod_in_open_case = flag;
+            scan.signal = report(ms);
+            known.handle_scan(scan.clone(), None).await;
+            assert!(known.lids.borrow().active.is_none());
+        }
+        scan.signal = report(0);
         known.handle_scan(scan.clone(), None).await;
         let first = known.lids.borrow().active.unwrap();
         assert_eq!(first.mac, MAC);

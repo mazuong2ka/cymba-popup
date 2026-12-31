@@ -5,10 +5,12 @@ use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use gtk::cairo::{
-    Context, Error, Filter, FontSlant, FontWeight, Format, ImageSurface, LineCap, LinearGradient,
+    Context, Error, Filter, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap,
+    LinearGradient,
 };
 use gtk::gdk;
 use gtk::prelude::*;
+use pango::{FontDescription, Layout, Weight};
 
 use super::{CLOSE_INSET, CLOSE_RADIUS};
 
@@ -16,8 +18,9 @@ const W: f64 = super::WIDTH as f64;
 const H: f64 = super::HEIGHT as f64;
 const PAD: f64 = super::PAD as f64;
 const RADIUS: f64 = 42.0;
-/// Falls back to the default sans-serif where it is not installed.
-const FONT: &str = "Adwaita Sans";
+/// Apple's own font where the user has installed it, else the closest free
+/// ones: Adwaita Sans is Inter.
+const FONTS: &str = "SF Pro Display,SF Pro,Adwaita Sans,Inter Variable,Inter,sans-serif";
 
 const PODS: [&str; 2] = ["left_airpod_pro3.png", "right_airpod_pro3.png"];
 const POD_WIDTH: f64 = 92.0;
@@ -31,6 +34,7 @@ const LEVEL_Y: f64 = 274.0;
 /// Pods this close in level share one reading, the lower of the two.
 const TOGETHER: u8 = 5;
 
+const TITLE_LIMIT: f64 = W - 130.0;
 const TEXT: u32 = 0x000000;
 const SECONDARY: u32 = 0x6e6e73;
 const GREEN: u32 = 0x34c759;
@@ -183,25 +187,51 @@ fn case(cr: &Context) -> Result<(), Error> {
     cr.restore()
 }
 
-fn font(cr: &Context, size: f64, weight: FontWeight) {
-    cr.select_font_face(FONT, FontSlant::Normal, weight);
-    cr.set_font_size(size);
+/// One line of text, and its width. Not hinted, so that the letters keep their
+/// shapes and distances, and with the font's drawing for `optical`, the size
+/// the text is meant for: a smaller drawing is wider.
+fn line(
+    cr: &Context,
+    text: &str,
+    size: f64,
+    optical: f64,
+    weight: Weight,
+) -> Result<(Layout, f64), Error> {
+    let layout = pangocairo::functions::create_layout(cr);
+    let context = layout.context();
+    let mut options = FontOptions::new()?;
+    options.set_hint_style(HintStyle::None);
+    options.set_hint_metrics(HintMetrics::Off);
+    pangocairo::functions::context_set_font_options(&context, Some(&options));
+    context.set_round_glyph_positions(false);
+    let mut font = FontDescription::from_string(&format!("{FONTS} @opsz={optical}"));
+    font.set_weight(weight);
+    font.set_absolute_size(size * f64::from(pango::SCALE));
+    layout.set_font_description(Some(&font));
+    layout.set_single_paragraph_mode(true);
+    layout.set_text(text);
+    let width = f64::from(layout.size().0) / f64::from(pango::SCALE);
+    Ok((layout, width))
+}
+
+/// Shows a line with its baseline's start at the point.
+fn show(cr: &Context, layout: &Layout, x: f64, baseline: f64) {
+    let ascent = f64::from(layout.baseline()) / f64::from(pango::SCALE);
+    cr.move_to(x, baseline - ascent);
+    pangocairo::functions::show_layout(cr, layout);
 }
 
 /// The name, made smaller where it would run into the close button.
 fn heading(cr: &Context, text: &str) -> Result<(), Error> {
-    const SIZE: f64 = 27.0;
-    const LIMIT: f64 = W - 130.0;
+    const SIZE: f64 = 28.0;
     let text = text.split('\0').next().unwrap_or_default();
-    font(cr, SIZE, FontWeight::Bold);
-    let mut width = cr.text_extents(text)?.x_advance();
-    if width > LIMIT {
-        cr.set_font_size(SIZE * LIMIT / width);
-        width = LIMIT;
+    let (mut layout, mut width) = line(cr, text, SIZE, SIZE, Weight::Semibold)?;
+    if width > TITLE_LIMIT {
+        (layout, width) = line(cr, text, SIZE * TITLE_LIMIT / width, SIZE, Weight::Semibold)?;
     }
     source(cr, TEXT, 1.0);
-    cr.move_to((W - width) / 2.0, 56.0);
-    cr.show_text(text)
+    show(cr, &layout, (W - width) / 2.0, 56.0);
+    Ok(())
 }
 
 /// A level and its battery side by side, centered on `x`. An unknown one is
@@ -211,17 +241,15 @@ fn reading(cr: &Context, x: f64, level: Option<u8>) -> Result<(), Error> {
     const HEIGHT: f64 = 12.0;
     const SPACE: f64 = 6.0;
     const EDGE: f64 = 2.0;
-    font(cr, 15.0, FontWeight::Normal);
     source(cr, SECONDARY, 1.0);
     let text = level.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
-    let width = cr.text_extents(&text)?.x_advance();
+    let (layout, width) = line(cr, &text, 15.0, 15.0, Weight::Medium)?;
     let Some(level) = level else {
-        cr.move_to(x - width / 2.0, LEVEL_Y);
-        return cr.show_text(&text);
+        show(cr, &layout, x - width / 2.0, LEVEL_Y);
+        return Ok(());
     };
     let start = x - (width + SPACE + WIDTH + 2.6) / 2.0;
-    cr.move_to(start, LEVEL_Y);
-    cr.show_text(&text)?;
+    show(cr, &layout, start, LEVEL_Y);
 
     let (left, top) = ((start + width + SPACE).round(), LEVEL_Y - 11.0);
     roundbox(cr, [left + 0.5, top + 0.5, WIDTH - 1.0, HEIGHT - 1.0], 3.6);
@@ -321,11 +349,15 @@ mod tests {
     const STRIDE: usize = super::super::WIDTH as usize + 2 * MARGIN;
 
     fn render(levels: [Option<u8>; 3]) -> Vec<u32> {
+        render_named("AirPods Pro 3", levels)
+    }
+
+    fn render_named(title: &str, levels: [Option<u8>; 3]) -> Vec<u32> {
         crate::ui::register_resources();
         let height = super::super::HEIGHT + 2 * super::super::PAD;
         let image = ImageSurface::create(Format::ARgb32, STRIDE as i32, height).unwrap();
         let cr = Context::new(&image).unwrap();
-        draw(&cr, "AirPods Pro 3", levels, false);
+        draw(&cr, title, levels, false);
         cr.status().unwrap();
         drop(cr);
         let data = image.take_data().unwrap();
@@ -358,6 +390,17 @@ mod tests {
         assert!(!level_row_has(&pixels, CASE_X, 42, ON));
         assert!(!level_row_has(&pixels, CASE_X, 42, LOW));
         assert_ne!(pixels, render([Some(100), Some(10), Some(0)]));
+    }
+
+    #[test]
+    fn a_long_name_stays_clear_of_the_close_button() {
+        let pixels = render_named("A pair with a very long name of its own", [None; 3]);
+        let edge = MARGIN + ((W + TITLE_LIMIT) / 2.0) as usize + 2;
+        let close = MARGIN + (W - f64::from(CLOSE_INSET) - CLOSE_RADIUS) as usize - 1;
+        for y in MARGIN + 30..MARGIN + 70 {
+            let gap = &pixels[y * STRIDE + edge..y * STRIDE + close];
+            assert!(gap.iter().all(|p| *p == 0xffffffff), "row {y}");
+        }
     }
 
     #[test]

@@ -212,8 +212,9 @@ A drawing area draws the card with Cairo, always white: the pods from the
 images the window uses, the case drawn, the same for every model. Pods within
 5% of each other share one reading, the lower; otherwise each has its own. The
 card does not say whether the pair is connected; the notification does.
-Its text is set in SF Pro where the user has it, else in Adwaita Sans, through
-Pango: Cairo's own text calls take a variable font's small size drawing for
+Its text is set in SF Pro where the user has it, else in Adwaita Sans, which
+`install.sh` installs where it is missing (`assets/fonts`, under the SIL Open
+Font License), through Pango: Cairo's own text calls take a variable font's small size drawing for
 every size.
 The card is drawn once per change and the window moved, on a critically damped
 spring: a card dismissed on its way up, or opened again on its way down, turns

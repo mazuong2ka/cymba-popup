@@ -1,7 +1,7 @@
 #!/bin/sh
 # Packs a built binary into the release tarball:
 #   dist/cymba-<version>-<arch>-linux.tar.gz
-# with the binary, install.sh, the theme icons, LICENSE and README.md.
+# with the binary, install.sh, the theme icons, the popup's font, LICENSE and README.md.
 # Usage: scripts/package.sh [binary]   (default: target/release/cymba)
 #
 # File order, owners and timestamps are fixed (the last commit's time), so the
@@ -24,6 +24,7 @@ install -Dm644 "assets/icons/hicolor/scalable/apps/$app_id.svg" \
     "$root/icons/hicolor/scalable/apps/$app_id.svg"
 install -Dm644 "assets/icons/hicolor/symbolic/apps/$app_id-symbolic.svg" \
     "$root/icons/hicolor/symbolic/apps/$app_id-symbolic.svg"
+install -Dm644 -t "$root/fonts" assets/fonts/AdwaitaSans-Regular.ttf assets/fonts/LICENSE
 install -m644 LICENSE README.md "$root/"
 
 mkdir -p dist

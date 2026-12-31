@@ -89,11 +89,11 @@ hooks:
 clean:
 	cargo clean
 
-# Install for the current user: binary, icons, launcher and autostart entries
+# Install for the current user: binary, icons, font, launcher and autostart entries
 # (scripts/install.sh, which the release tarball ships too). PREFIX defaults to
 # ~/.local, so none of this needs sudo.
 install: build-release
-	BIN=target/release/cymba ICONS=assets/icons scripts/install.sh
+	BIN=target/release/cymba ICONS=assets/icons FONTS=assets/fonts scripts/install.sh
 
 uninstall:
 	scripts/install.sh --uninstall

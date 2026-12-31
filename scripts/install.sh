@@ -1,20 +1,22 @@
 #!/bin/sh
-# Installs Cymba for the current user: the binary, the icons, the launcher
-# entry and the autostart entry. Everything is user-local, so none of it needs
+# Installs Cymba for the current user: the binary, the icons, the case popup's
+# font, the launcher entry and the autostart entry. Everything is user-local, so none of it needs
 # sudo. `install.sh --uninstall` removes it all again.
 #
-# BIN and ICONS default to the release tarball's layout next to this script;
+# BIN, ICONS and FONTS default to the release tarball's layout next to this script;
 # `make install` points them at the build output and the checkout.
 set -eu
 
 here=$(dirname "$(readlink -f "$0")")
 BIN=${BIN:-$here/cymba}
 ICONS=${ICONS:-$here/icons}
+FONTS=${FONTS:-$here/fonts}
 PREFIX=${PREFIX:-$HOME/.local}
 
 APP_ID=io.github.mstroecker.Cymba
 BINDIR=$PREFIX/bin
 ICONDIR=$PREFIX/share/icons/hicolor
+FONTDIR=$PREFIX/share/fonts/cymba
 APPDIR=$PREFIX/share/applications
 AUTOSTART=$HOME/.config/autostart
 # The app's earlier IDs: com.linuxpods.app before the Flathub-style ID, and
@@ -57,6 +59,7 @@ remove_legacy() {
 }
 
 refresh_caches() {
+    fc-cache "$PREFIX/share/fonts" 2>/dev/null || true
     gtk-update-icon-cache -qtf "$ICONDIR" 2>/dev/null || true
     update-desktop-database "$APPDIR" 2>/dev/null || true
 }
@@ -68,7 +71,9 @@ if [ "${1:-}" = --uninstall ]; then
         "$ICONDIR/scalable/apps/$APP_ID.svg" \
         "$ICONDIR/symbolic/apps/$APP_ID-symbolic.svg" \
         "$AUTOSTART/$APP_ID.desktop" \
-        "$APPDIR/$APP_ID.desktop"
+        "$APPDIR/$APP_ID.desktop" \
+        "$FONTDIR/AdwaitaSans-Regular.ttf" "$FONTDIR/LICENSE"
+    rmdir "$FONTDIR" 2>/dev/null || true
     refresh_caches
     echo "Cymba uninstalled"
     exit 0
@@ -86,6 +91,13 @@ install -Dm644 "$ICONS/hicolor/scalable/apps/$APP_ID.svg" \
     "$ICONDIR/scalable/apps/$APP_ID.svg"
 install -Dm644 "$ICONS/hicolor/symbolic/apps/$APP_ID-symbolic.svg" \
     "$ICONDIR/symbolic/apps/$APP_ID-symbolic.svg"
+
+# The case popup's font, unless the system or the user has it already: GNOME
+# brings it, other desktops may not.
+if ! fc-list "Adwaita Sans" file 2>/dev/null | grep -vF "$FONTDIR/" | grep -q .; then
+    install -Dm644 "$FONTS/AdwaitaSans-Regular.ttf" "$FONTDIR/AdwaitaSans-Regular.ttf"
+    install -Dm644 "$FONTS/LICENSE" "$FONTDIR/LICENSE"
+fi
 
 mkdir -p "$AUTOSTART" "$APPDIR"
 cat > "$AUTOSTART/$APP_ID.desktop" <<EOF

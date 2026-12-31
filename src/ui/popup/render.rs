@@ -19,8 +19,11 @@ const H: f64 = super::HEIGHT as f64;
 const PAD: f64 = super::PAD as f64;
 const RADIUS: f64 = 42.0;
 /// Apple's own font where the user has installed it, else the closest free
-/// ones: Adwaita Sans is Inter.
-const FONTS: &str = "SF Pro Display,SF Pro,Adwaita Sans,Inter Variable,Inter,sans-serif";
+/// ones: Adwaita Sans, which `install.sh` brings, is Inter. Where a family
+/// comes as a file per size, the name takes the one for large text.
+const LARGE: &str =
+    "SF Pro Display,SF Pro,Adwaita Sans,Inter Display,Inter Variable,Inter,sans-serif";
+const SMALL: &str = "SF Pro Text,SF Pro,Adwaita Sans,Inter Variable,Inter,sans-serif";
 
 const PODS: [&str; 2] = ["left_airpod_pro3.png", "right_airpod_pro3.png"];
 const POD_WIDTH: f64 = 92.0;
@@ -204,7 +207,8 @@ fn line(
     options.set_hint_metrics(HintMetrics::Off);
     pangocairo::functions::context_set_font_options(&context, Some(&options));
     context.set_round_glyph_positions(false);
-    let mut font = FontDescription::from_string(&format!("{FONTS} @opsz={optical}"));
+    let families = if optical < 20.0 { SMALL } else { LARGE };
+    let mut font = FontDescription::from_string(&format!("{families} @opsz={optical}"));
     font.set_weight(weight);
     font.set_absolute_size(size * f64::from(pango::SCALE));
     layout.set_font_description(Some(&font));

@@ -1,8 +1,12 @@
-//! The card's window and its motion. The card is drawn once and the window
-//! moved, by a timer of its own: on X11 GTK's frame clock was measured at 60
+//! The card's window and its motion. The card is drawn once, but for
+//! the artwork as it turns, and the window moved, by a timer of its own: on X11 GTK's frame clock was measured at 60
 //! frames a second on a 144 Hz display, with frame sync on as well as off.
 
-use super::{CLOSE_INSET, CLOSE_RADIUS, HEIGHT, MARGIN, PAD, Popup, WIDTH, render, x11};
+use super::{
+    CLOSE_INSET, CLOSE_RADIUS, HEIGHT, MARGIN, PAD, Popup, WIDTH, film::Film, render, turn::Turn,
+    x11,
+};
+use gtk::cairo::{Context, Error, Format, ImageSurface};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -57,10 +61,87 @@ impl Spring {
     }
 }
 
+/// What turns on the card: the user's film of the pair, else the models.
+#[derive(Clone)]
+enum Artwork {
+    Film(Rc<Film>),
+    Models(Rc<Turn>),
+}
+
+impl Artwork {
+    fn new(product: u16, area: &gtk::DrawingArea) -> Self {
+        Film::open(product).map_or_else(|| Self::Models(Turn::new(area)), Self::Film)
+    }
+
+    fn start(&self, area: &gtk::DrawingArea) {
+        match self {
+            Self::Film(film) => film.start(area),
+            Self::Models(turn) => turn.start(area),
+        }
+    }
+
+    fn hide(&self, hidden: bool) {
+        match self {
+            Self::Film(film) => film.hidden.set(hidden),
+            Self::Models(turn) => turn.hidden.set(hidden),
+        }
+    }
+
+    fn columns(&self) -> &'static render::Columns {
+        match self {
+            Self::Film(_) => &render::FILM,
+            Self::Models(_) => &render::MODELS,
+        }
+    }
+
+    fn draw(&self, cr: &Context) -> Result<(), Error> {
+        match self {
+            Self::Film(film) => film.draw(cr, render::middle()),
+            Self::Models(turn) => turn.draw(cr, render::artwork()),
+        }
+    }
+}
+
+/// The card without its artwork, kept while that turns on it.
+type Base = Rc<RefCell<Option<(i32, ImageSurface)>>>;
+
+fn paint(
+    cr: &Context,
+    base: &Base,
+    artwork: &Artwork,
+    scale: i32,
+    popup: &Popup,
+) -> Result<(), Error> {
+    let mut base = base.borrow_mut();
+    if base.as_ref().is_none_or(|(drawn, _)| *drawn != scale) {
+        let (width, height) = (WIDTH + 2 * PAD, HEIGHT + 2 * PAD);
+        let surface = ImageSurface::create(Format::ARgb32, width * scale, height * scale)?;
+        surface.set_device_scale(f64::from(scale), f64::from(scale));
+        if let Some(card) = popup.card.borrow().as_ref() {
+            let cr = Context::new(&surface)?;
+            render::draw(
+                &cr,
+                &card.title,
+                card.levels,
+                artwork.columns(),
+                popup.hover.get(),
+            );
+        }
+        *base = Some((scale, surface));
+    }
+    if let Some((_, surface)) = base.as_ref() {
+        cr.set_source_surface(surface, 0.0, 0.0)?;
+        cr.paint()?;
+    }
+    artwork.draw(cr)
+}
+
 pub(super) struct Native {
     window: gtk::Window,
     area: gtk::DrawingArea,
     position: Option<x11::Position>,
+    base: Base,
+    artwork: Artwork,
     spring: Cell<Spring>,
     timer: RefCell<Option<glib::SourceId>>,
 }
@@ -90,11 +171,15 @@ impl Native {
             return None;
         }
 
+        let base = Base::default();
+        let product = popup.card.borrow().as_ref().map_or(0, |card| card.product);
+        let artwork = Artwork::new(product, &area);
         let weak = Rc::downgrade(popup);
-        area.set_draw_func(move |_, cr, _, _| {
+        let (card, drawn) = (base.clone(), artwork.clone());
+        area.set_draw_func(move |area, cr, _, _| {
             let Some(p) = weak.upgrade() else { return };
-            if let Some(card) = p.card.borrow().as_ref() {
-                render::draw(cr, &card.title, card.levels, p.hover.get());
+            if let Err(error) = paint(cr, &card, &drawn, area.scale_factor(), &p) {
+                tracing::warn!(%error, "Could not paint AirPods popup");
             }
             if let Some(start) = p.first_draw.take() {
                 tracing::debug!(target: "case_popup", state_to_draw_us = start.elapsed().as_micros() as u64,
@@ -142,6 +227,8 @@ impl Native {
             window,
             area,
             position,
+            base,
+            artwork,
             spring: Cell::new(Spring::AWAY),
             timer: RefCell::default(),
         })
@@ -150,6 +237,7 @@ impl Native {
     /// Starts from where the card is, so one that was leaving turns back.
     pub fn enter(&self, popup: &Rc<Popup>) {
         self.redraw();
+        self.artwork.start(&self.area);
         if !self.animate(popup, false) {
             self.place(Spring {
                 offset: 0.0,
@@ -168,11 +256,15 @@ impl Native {
 
     /// Draws the card anew, after a change to what it shows.
     pub fn redraw(&self) {
+        self.base.take();
         self.area.queue_draw();
     }
 
     fn place(&self, spring: Spring) {
         self.spring.set(spring);
+        // A window drawn while it is off the screen waits a second for each
+        // frame, and the main loop with it.
+        self.artwork.hide(spring.offset > TRAVEL * 0.7);
         if let Some(position) = &self.position {
             position.move_by(spring.offset);
             if position.above_panel {

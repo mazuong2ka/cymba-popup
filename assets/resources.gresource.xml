@@ -9,6 +9,10 @@
     <file>left_airpod_pro3.png</file>
     <file>right_airpod_pro3.png</file>
     <file>airpod_case.png</file>
+    <file>case_still.png</file>
+    <file>case_turn.png</file>
+    <file>pod_still.png</file>
+    <file>pod_turn.png</file>
     <file alias="icons/scalable/apps/io.github.mstroecker.Cymba.svg">icons/hicolor/scalable/apps/io.github.mstroecker.Cymba.svg</file>
     <file alias="icons/scalable/apps/io.github.mstroecker.Cymba-symbolic.svg">icons/hicolor/symbolic/apps/io.github.mstroecker.Cymba-symbolic.svg</file>
     <file alias="icons/scalable/status/cymba-in-ear-symbolic.svg">icons/cymba-in-ear-symbolic.svg</file>

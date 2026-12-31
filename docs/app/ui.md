@@ -208,15 +208,22 @@ counts as Connected. Both states keep the levels.
 On X11 the window is override-redirect with a notification type, no input
 focus and the monitor workarea in logical pixels. Only the X11 module loads
 backend symbols. Other backends use one replaceable desktop notification.
-A drawing area draws the card with Cairo, always white: the pods from the
-images the window uses, the case drawn, the same for every model. Pods within
+A drawing area draws the card with Cairo, always white. The pods and the open case are
+rendered from models of this project (`assets/pod`), the same for every model.
+They turn once as the card comes up, through the views in `pod_turn.png` and
+`case_turn.png`, blended between two; a thread decodes them, and they are freed
+with the card. With the desktop's animations off they stay still. Where the user has put
+views of the model in `~/.local/share/cymba/popup/<product id in hex>`
+(`001.png` on, 60 a second), these play in a loop instead, a thread decoding a
+few ahead. `scripts/popup-video.py` makes them from a video. Cymba ships no such
+views, as Apple's are not free to pass on. Pods within
 5% of each other share one reading, the lower; otherwise each has its own. The
 card does not say whether the pair is connected; the notification does.
 Its text is set in SF Pro where the user has it, else in Adwaita Sans, which
 `install.sh` installs where it is missing (`assets/fonts`, under the SIL Open
 Font License), through Pango: Cairo's own text calls take a variable font's small size drawing for
 every size.
-The card is drawn once per change and the window moved, on a critically damped
+The card is drawn once per change, the artwork on top of it, and the window moved, on a critically damped
 spring: a card dismissed on its way up, or opened again on its way down, turns
 with the speed it has. A timer of its own moves it, during the entrance and
 exit only, as GTK's frame clock was measured at 60 frames a second on a 144 Hz

@@ -1,15 +1,9 @@
 //! The card's drawing, in logical pixels: the name above the pods and the
 //! case, each with its level below.
 
-use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use gtk::cairo::{
-    Context, Error, Filter, FontOptions, Format, HintMetrics, HintStyle, ImageSurface, LineCap,
-    LinearGradient,
-};
-use gtk::gdk;
-use gtk::prelude::*;
+use gtk::cairo::{Context, Error, FontOptions, HintMetrics, HintStyle, LineCap};
 use pango::{FontDescription, Layout, Weight};
 
 use super::{CLOSE_INSET, CLOSE_RADIUS};
@@ -25,12 +19,26 @@ const LARGE: &str =
     "SF Pro Display,SF Pro,Adwaita Sans,Inter Display,Inter Variable,Inter,sans-serif";
 const SMALL: &str = "SF Pro Text,SF Pro,Adwaita Sans,Inter Variable,Inter,sans-serif";
 
-const PODS: [&str; 2] = ["left_airpod_pro3.png", "right_airpod_pro3.png"];
-const POD_WIDTH: f64 = 92.0;
 /// The columns' centers: each pod, the two together, and the case.
-const POD_X: [f64; 2] = [74.0, 168.0];
-const PAIR_X: f64 = 121.0;
-const CASE_X: f64 = 290.0;
+pub(super) struct Columns {
+    pods: [f64; 2],
+    pair: f64,
+    case: f64,
+}
+
+/// Where the bundled models have room to turn.
+pub(super) const MODELS: Columns = Columns {
+    pods: [70.0, 178.0],
+    pair: 124.0,
+    case: 300.0,
+};
+/// Below the pair and the case of a film. The pods cross as they turn, so
+/// their readings stand apart as far as their text needs.
+pub(super) const FILM: Columns = Columns {
+    pods: [50.0, 127.0],
+    pair: 88.5,
+    case: 284.0,
+};
 /// The middle of the artwork and the levels' baseline.
 const ART_Y: f64 = 166.0;
 const LEVEL_Y: f64 = 274.0;
@@ -58,17 +66,6 @@ fn fill(cr: &Context, color: u32, alpha: f64) -> Result<(), Error> {
     cr.fill()
 }
 
-/// Fills the path with a gradient along the line, stops as (offset, color).
-fn shade(cr: &Context, line: [f64; 4], stops: &[(f64, u32)]) -> Result<(), Error> {
-    let gradient = LinearGradient::new(line[0], line[1], line[2], line[3]);
-    for &(offset, color) in stops {
-        let [r, g, b] = channels(color);
-        gradient.add_color_stop_rgb(offset, r, g, b);
-    }
-    cr.set_source(&gradient)?;
-    cr.fill()
-}
-
 /// A box with one radius for its top corners and one for its bottom ones.
 fn tab(cr: &Context, [x, y, w, h]: [f64; 4], top: f64, bottom: f64) {
     cr.new_sub_path();
@@ -81,113 +78,6 @@ fn tab(cr: &Context, [x, y, w, h]: [f64; 4], top: f64, bottom: f64) {
 
 fn roundbox(cr: &Context, area: [f64; 4], r: f64) {
     tab(cr, area, r, r);
-}
-
-/// A bundled image as a Cairo surface: GDK's download format is Cairo's.
-fn load(name: &str) -> Result<ImageSurface, Error> {
-    let texture = gdk::Texture::from_resource(&format!("{}/{name}", crate::APP_PATH));
-    let mut surface = ImageSurface::create(Format::ARgb32, texture.width(), texture.height())?;
-    let stride = surface.stride() as usize;
-    if let Ok(mut data) = surface.data() {
-        texture.download(&mut data, stride);
-    }
-    Ok(surface)
-}
-
-fn pod(cr: &Context, index: usize) -> Result<(), Error> {
-    thread_local! {
-        static IMAGES: [OnceCell<ImageSurface>; 2] = const { [const { OnceCell::new() }; 2] };
-    }
-    let image = IMAGES.with(|images| {
-        if let Some(image) = images[index].get() {
-            return Ok::<_, Error>(image.clone());
-        }
-        let image = load(PODS[index])?;
-        Ok(images[index].get_or_init(|| image).clone())
-    })?;
-    let scale = POD_WIDTH / f64::from(image.width());
-    cr.save()?;
-    cr.translate(
-        POD_X[index] - POD_WIDTH / 2.0,
-        ART_Y - f64::from(image.height()) * scale / 2.0,
-    );
-    cr.scale(scale, scale);
-    cr.set_source_surface(&image, 0.0, 0.0)?;
-    cr.source().set_filter(Filter::Best);
-    cr.paint()?;
-    cr.restore()
-}
-
-/// The open case from the front. Drawn, as the bundled image of it is only
-/// 92 pixels wide.
-fn case(cr: &Context) -> Result<(), Error> {
-    cr.save()?;
-    cr.translate(CASE_X - 66.0, ART_Y - 57.0);
-
-    // The lid, seen from inside, with a well for each pod's stem.
-    tab(cr, [1.0, 0.0, 130.0, 47.0], 21.0, 19.0);
-    shade(
-        cr,
-        [0.0, 0.0, 0.0, 47.0],
-        &[(0.0, 0xf7f7f9), (0.5, 0xe9e9ed), (1.0, 0xd6d6db)],
-    )?;
-    tab(cr, [6.0, 3.5, 120.0, 40.0], 18.0, 16.0);
-    shade(
-        cr,
-        [0.0, 3.0, 0.0, 44.0],
-        &[(0.0, 0xd3d3d8), (0.35, 0xe2e2e6), (1.0, 0xf1f1f4)],
-    )?;
-    for x in [10.0, 69.0] {
-        tab(cr, [x, 6.0, 53.0, 32.0], 15.0, 15.0);
-        shade(
-            cr,
-            [0.0, 6.0, 0.0, 38.0],
-            &[(0.0, 0xb4b4bb), (0.45, 0xcacad0), (1.0, 0xe6e6ea)],
-        )?;
-    }
-
-    // The hinge between lid and body.
-    roundbox(cr, [37.0, 40.0, 58.0, 8.0], 2.0);
-    shade(
-        cr,
-        [0.0, 40.0, 0.0, 48.0],
-        &[(0.0, 0xd9d9dd), (0.4, 0xa9a9b0), (1.0, 0x8e8e96)],
-    )?;
-
-    // The body, darker toward its sides and its bottom edge.
-    let body = [0.0, 47.0, 132.0, 67.0];
-    tab(cr, body, 3.0, 35.0);
-    shade(
-        cr,
-        [0.0, 47.0, 0.0, 114.0],
-        &[
-            (0.0, 0xfdfdfe),
-            (0.6, 0xf4f4f7),
-            (0.88, 0xe7e7ec),
-            (1.0, 0xd2d2d9),
-        ],
-    )?;
-    tab(cr, body, 3.0, 35.0);
-    let sides = LinearGradient::new(0.0, 0.0, 132.0, 0.0);
-    for (offset, alpha) in [
-        (0.0, 0.13),
-        (0.09, 0.02),
-        (0.5, 0.0),
-        (0.91, 0.02),
-        (1.0, 0.13),
-    ] {
-        sides.add_color_stop_rgba(offset, 0.35, 0.35, 0.42, alpha);
-    }
-    cr.set_source(&sides)?;
-    cr.fill()?;
-    // The rim's edge, and the shadow the lid leaves on it.
-    cr.rectangle(3.0, 47.0, 126.0, 1.2);
-    fill(cr, 0x9a9aa3, 0.45)?;
-
-    cr.new_sub_path();
-    cr.arc(66.0, 64.0, 1.7, 0.0, TAU);
-    fill(cr, GREEN, 1.0)?;
-    cr.restore()
 }
 
 /// One line of text, and its width. Not hinted, so that the letters keep their
@@ -320,27 +210,43 @@ fn card(
     cr: &Context,
     title: &str,
     [left, right, in_case]: [Option<u8>; 3],
+    columns: &Columns,
     hover: bool,
 ) -> Result<(), Error> {
     cr.translate(PAD, PAD);
     background(cr)?;
     heading(cr, title)?;
-    pod(cr, 0)?;
-    pod(cr, 1)?;
-    case(cr)?;
     if let Some(level) = shared(left, right) {
-        reading(cr, PAIR_X, level)?;
+        reading(cr, columns.pair, level)?;
     } else {
-        reading(cr, POD_X[0], left)?;
-        reading(cr, POD_X[1], right)?;
+        reading(cr, columns.pods[0], left)?;
+        reading(cr, columns.pods[1], right)?;
     }
-    reading(cr, CASE_X, in_case)?;
+    reading(cr, columns.case, in_case)?;
     close(cr, hover)
 }
 
-pub(super) fn draw(cr: &Context, title: &str, levels: [Option<u8>; 3], hover: bool) {
+/// Where the pods and the case go, which are drawn apart from the card as they
+/// turn.
+pub(super) fn artwork() -> [(f64, f64); 3] {
+    [MODELS.pods[0], MODELS.pods[1], MODELS.case].map(|x| (PAD + x, PAD + ART_Y))
+}
+
+/// The middle of the artwork.
+pub(super) fn middle() -> (f64, f64) {
+    (PAD + W / 2.0, PAD + ART_Y)
+}
+
+/// The card without its artwork.
+pub(super) fn draw(
+    cr: &Context,
+    title: &str,
+    levels: [Option<u8>; 3],
+    columns: &Columns,
+    hover: bool,
+) {
     if let Err(error) = cr.save().and_then(|()| {
-        let result = card(cr, title, levels, hover);
+        let result = card(cr, title, levels, columns, hover);
         result.and(cr.restore())
     }) {
         tracing::warn!(%error, "Could not render AirPods popup");
@@ -350,6 +256,7 @@ pub(super) fn draw(cr: &Context, title: &str, levels: [Option<u8>; 3], hover: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gtk::cairo::{Format, ImageSurface};
 
     const MARGIN: usize = super::super::PAD as usize;
     const STRIDE: usize = super::super::WIDTH as usize + 2 * MARGIN;
@@ -359,11 +266,10 @@ mod tests {
     }
 
     fn render_named(title: &str, levels: [Option<u8>; 3]) -> Vec<u32> {
-        crate::ui::register_resources();
         let height = super::super::HEIGHT + 2 * super::super::PAD;
         let image = ImageSurface::create(Format::ARgb32, STRIDE as i32, height).unwrap();
         let cr = Context::new(&image).unwrap();
-        draw(&cr, title, levels, false);
+        draw(&cr, title, levels, &MODELS, false);
         cr.status().unwrap();
         drop(cr);
         let data = image.take_data().unwrap();
@@ -391,10 +297,10 @@ mod tests {
         const ON: u32 = 0xff34c759;
         const LOW: u32 = 0xffff3b30;
         let pixels = render([Some(100), Some(10), None]);
-        assert!(level_row_has(&pixels, POD_X[0], 42, ON));
-        assert!(level_row_has(&pixels, POD_X[1], 42, LOW));
-        assert!(!level_row_has(&pixels, CASE_X, 42, ON));
-        assert!(!level_row_has(&pixels, CASE_X, 42, LOW));
+        assert!(level_row_has(&pixels, MODELS.pods[0], 42, ON));
+        assert!(level_row_has(&pixels, MODELS.pods[1], 42, LOW));
+        assert!(!level_row_has(&pixels, MODELS.case, 42, ON));
+        assert!(!level_row_has(&pixels, MODELS.case, 42, LOW));
         assert_ne!(pixels, render([Some(100), Some(10), Some(0)]));
     }
 
@@ -406,17 +312,6 @@ mod tests {
         for y in MARGIN + 30..MARGIN + 70 {
             let gap = &pixels[y * STRIDE + edge..y * STRIDE + close];
             assert!(gap.iter().all(|p| *p == 0xffffffff), "row {y}");
-        }
-    }
-
-    #[test]
-    fn the_artwork_is_on_a_white_card() {
-        let pixels = render([None; 3]);
-        let row = (ART_Y as usize + MARGIN) * STRIDE + MARGIN;
-        assert_eq!(pixels[row + 12], 0xffffffff);
-        for x in [POD_X[0], POD_X[1], CASE_X] {
-            let x = row + x as usize;
-            assert!(pixels[x - 30..x + 30].iter().any(|p| *p != 0xffffffff));
         }
     }
 }

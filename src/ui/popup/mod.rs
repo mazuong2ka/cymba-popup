@@ -1,6 +1,8 @@
 //! Case openings reach GTK independently of the throttled main window.
 //! One card at a time, with a fresh lifetime only for a new opening.
+mod film;
 mod render;
+mod turn;
 mod window;
 mod x11;
 
@@ -25,11 +27,14 @@ const CLOSE_INSET: i32 = 33;
 const CLOSE_RADIUS: f64 = 15.0;
 /// Between the card and the bottom of the work area.
 const MARGIN: i32 = 14;
-const DISMISS: Duration = Duration::from_millis(4700);
+/// Long enough for a film's whole turn, six seconds.
+const DISMISS: Duration = Duration::from_millis(6500);
 const NOTIFICATION: &str = "case-popup";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Card {
+    /// The model, as its product id.
+    product: u16,
     title: String,
     connected: bool,
     levels: [Option<u8>; 3],
@@ -54,6 +59,7 @@ impl Card {
             ];
         }
         Self {
+            product: opening.model.product_id,
             title: opening.model.model_name(),
             connected,
             levels,
@@ -110,7 +116,14 @@ impl Popup {
         self.hover.set(false);
         self.first_draw.set(Some(started));
         self.visible.send_replace(mac);
-        self.card.replace(Some(card));
+        let product = card.product;
+        let before = self.card.replace(Some(card));
+        // The artwork is the model's.
+        if before.is_some_and(|old| old.product != product)
+            && let Some(win) = self.window.take()
+        {
+            win.destroy();
+        }
         if self.window.borrow().is_none() && (x11::supported() || self.demo.is_some()) {
             self.window.replace(window::Native::new(self));
         }
@@ -287,6 +300,7 @@ pub fn demo() -> glib::ExitCode {
     let main = glib::MainLoop::new(None, false);
     let popup = Popup::new(None, Some(main.clone()));
     let mut card = Card {
+        product: 0x2027,
         title: "AirPods Pro 3".into(),
         connected: false,
         levels: [Some(90), Some(80), Some(60)],

@@ -195,7 +195,7 @@ not held back, as:
 ## Case popup
 
 The GTK main context follows [live opening events](state.md#live-openings)
-even when the main window is hidden. A new opening takes the top-right corner.
+even when the main window is hidden. A new opening rises from the bottom center.
 A duplicate, an ear's battery change or a connection updates the same card.
 Closing the lid dismisses it. A manual or timed dismissal consumes that
 opening. Unlocking, re-enabling the switch or attaching a link cannot replay it.
@@ -203,19 +203,26 @@ opening. Unlocking, re-enabling the switch or attaching a link cannot replay it.
 The card uses exact levels from the identified advertisement. An active AAP
 reading takes precedence independently for each part it reports. A missing
 part reads as “—” and zero is a real level. Only a local attachment or AAP link
-counts as Connected. Both states keep the three battery columns.
+counts as Connected. Both states keep the levels.
 
 On X11 the window is override-redirect with a notification type, no input
 focus and the monitor workarea in logical pixels. Only the X11 module loads
 backend symbols. Other backends use one replaceable desktop notification.
-A drawing area ports the MayPods-EN Cairo artwork. Frame ticks run during
-the entrance and exit only. The single dismissal timeout is replaced on
+A drawing area draws the card with Cairo, always white: the pods from the
+images the window uses, the case drawn, the same for every model. Pods within
+5% of each other share one reading, the lower; otherwise each has its own. The
+card does not say whether the pair is connected; the notification does.
+The card is drawn once per change and the window moved, on a critically damped
+spring: a card dismissed on its way up, or opened again on its way down, turns
+with the speed it has. A timer of its own moves it, during the entrance and
+exit only, as GTK's frame clock was measured at 60 frames a second on a 144 Hz
+display under XWayland, with frame sync on as well as off. The single dismissal timeout is replaced on
 hover and removed on hide. There is no timer while hidden.
 
 For timing, run a single instance with `RUST_LOG=off,case_popup=debug`.
 The signal timestamp starts in Cymba's BlueZ signal drain. The state timestamp
 starts after identification. The draw timestamp ends at the first Cairo draw,
-before compositor presentation. Trace level also reports frame intervals.
+before compositor presentation. Trace level also reports the time between moves.
 No physical lid-to-radio time can be inferred from these timestamps.
 
 ## Settings

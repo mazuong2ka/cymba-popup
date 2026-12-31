@@ -1,23 +1,48 @@
-//! MayPods-EN's Cairo drawing, in logical pixels. Both status lines keep the
-//! three component readings so a connection never hides the case's level.
+//! The card's drawing, in logical pixels: the name above the pods and the
+//! case, each with its level below.
 
+use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use gtk::cairo::{
-    Context, Error, FontSlant, FontWeight, Gradient, LineCap, LinearGradient, RadialGradient,
+    Context, Error, Filter, FontSlant, FontWeight, Format, ImageSurface, LineCap, LinearGradient,
 };
+use gtk::gdk;
+use gtk::prelude::*;
+
+use super::{CLOSE_INSET, CLOSE_RADIUS};
 
 const W: f64 = super::WIDTH as f64;
 const H: f64 = super::HEIGHT as f64;
 const PAD: f64 = super::PAD as f64;
+const RADIUS: f64 = 42.0;
+/// Falls back to the default sans-serif where it is not installed.
+const FONT: &str = "Adwaita Sans";
 
-fn rgb(color: u32) -> [f64; 3] {
-    let [_, r, g, b] = color.to_be_bytes();
-    [r, g, b].map(|v| f64::from(v) / 255.0)
+const PODS: [&str; 2] = ["left_airpod_pro3.png", "right_airpod_pro3.png"];
+const POD_WIDTH: f64 = 92.0;
+/// The columns' centers: each pod, the two together, and the case.
+const POD_X: [f64; 2] = [74.0, 168.0];
+const PAIR_X: f64 = 121.0;
+const CASE_X: f64 = 290.0;
+/// The middle of the artwork and the levels' baseline.
+const ART_Y: f64 = 166.0;
+const LEVEL_Y: f64 = 274.0;
+/// Pods this close in level share one reading, the lower of the two.
+const TOGETHER: u8 = 5;
+
+const TEXT: u32 = 0x000000;
+const SECONDARY: u32 = 0x6e6e73;
+const GREEN: u32 = 0x34c759;
+const RED: u32 = 0xff3b30;
+
+fn channels(color: u32) -> [f64; 3] {
+    let [_, r, g, b] = color.to_be_bytes().map(|v| f64::from(v) / 255.0);
+    [r, g, b]
 }
 
 fn source(cr: &Context, color: u32, alpha: f64) {
-    let [r, g, b] = rgb(color);
+    let [r, g, b] = channels(color);
     cr.set_source_rgba(r, g, b, alpha);
 }
 
@@ -26,279 +51,262 @@ fn fill(cr: &Context, color: u32, alpha: f64) -> Result<(), Error> {
     cr.fill()
 }
 
-fn gradient(cr: &Context, pattern: &Gradient, stops: &[(u32, f64)]) -> Result<(), Error> {
-    for (i, &(color, alpha)) in stops.iter().enumerate() {
-        let [r, g, b] = rgb(color);
-        pattern.add_color_stop_rgba(i as f64 / (stops.len() - 1) as f64, r, g, b, alpha);
+/// Fills the path with a gradient along the line, stops as (offset, color).
+fn shade(cr: &Context, line: [f64; 4], stops: &[(f64, u32)]) -> Result<(), Error> {
+    let gradient = LinearGradient::new(line[0], line[1], line[2], line[3]);
+    for &(offset, color) in stops {
+        let [r, g, b] = channels(color);
+        gradient.add_color_stop_rgb(offset, r, g, b);
     }
-    cr.set_source(pattern)?;
+    cr.set_source(&gradient)?;
     cr.fill()
 }
 
-fn linear<const N: usize>(
-    cr: &Context,
-    [x, y, x2, y2]: [f64; 4],
-    colors: [u32; N],
-) -> Result<(), Error> {
-    gradient(
-        cr,
-        &LinearGradient::new(x, y, x2, y2),
-        &colors.map(|c| (c, 1.0)),
-    )
-}
-
-fn roundbox(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+/// A box with one radius for its top corners and one for its bottom ones.
+fn tab(cr: &Context, [x, y, w, h]: [f64; 4], top: f64, bottom: f64) {
     cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
-    cr.arc(x + r, y + h - r, r, FRAC_PI_2, 2.0 * FRAC_PI_2);
-    cr.arc(x + r, y + r, r, 2.0 * FRAC_PI_2, 3.0 * FRAC_PI_2);
+    cr.arc(x + w - top, y + top, top, -FRAC_PI_2, 0.0);
+    cr.arc(x + w - bottom, y + h - bottom, bottom, 0.0, FRAC_PI_2);
+    cr.arc(x + bottom, y + h - bottom, bottom, FRAC_PI_2, TAU / 2.0);
+    cr.arc(x + top, y + top, top, TAU / 2.0, 3.0 * FRAC_PI_2);
     cr.close_path();
 }
 
-fn oval(cr: &Context, x: f64, y: f64, rx: f64, ry: f64) -> Result<(), Error> {
+fn roundbox(cr: &Context, area: [f64; 4], r: f64) {
+    tab(cr, area, r, r);
+}
+
+/// A bundled image as a Cairo surface: GDK's download format is Cairo's.
+fn load(name: &str) -> Result<ImageSurface, Error> {
+    let texture = gdk::Texture::from_resource(&format!("{}/{name}", crate::APP_PATH));
+    let mut surface = ImageSurface::create(Format::ARgb32, texture.width(), texture.height())?;
+    let stride = surface.stride() as usize;
+    if let Ok(mut data) = surface.data() {
+        texture.download(&mut data, stride);
+    }
+    Ok(surface)
+}
+
+fn pod(cr: &Context, index: usize) -> Result<(), Error> {
+    thread_local! {
+        static IMAGES: [OnceCell<ImageSurface>; 2] = const { [const { OnceCell::new() }; 2] };
+    }
+    let image = IMAGES.with(|images| {
+        if let Some(image) = images[index].get() {
+            return Ok::<_, Error>(image.clone());
+        }
+        let image = load(PODS[index])?;
+        Ok(images[index].get_or_init(|| image).clone())
+    })?;
+    let scale = POD_WIDTH / f64::from(image.width());
     cr.save()?;
-    cr.translate(x, y);
-    cr.scale(rx, ry);
-    cr.new_sub_path();
-    cr.arc(0.0, 0.0, 1.0, 0.0, TAU);
-    cr.close_path();
+    cr.translate(
+        POD_X[index] - POD_WIDTH / 2.0,
+        ART_Y - f64::from(image.height()) * scale / 2.0,
+    );
+    cr.scale(scale, scale);
+    cr.set_source_surface(&image, 0.0, 0.0)?;
+    cr.source().set_filter(Filter::Best);
+    cr.paint()?;
     cr.restore()
 }
 
-fn earbud(cr: &Context, x: f64, y: f64, flip: f64, angle: f64, scale: f64) -> Result<(), Error> {
+/// The open case from the front. Drawn, as the bundled image of it is only
+/// 92 pixels wide.
+fn case(cr: &Context) -> Result<(), Error> {
     cr.save()?;
-    cr.translate(x, y);
-    cr.rotate(angle.to_radians());
-    cr.scale(scale * flip, scale);
+    cr.translate(CASE_X - 66.0, ART_Y - 57.0);
 
-    // Silicone tip and recessed opening.
-    cr.save()?;
-    cr.translate(13.0, 1.0);
-    cr.rotate(-0.24);
-    roundbox(cr, -6.0, -9.0, 18.0, 19.0, 6.0);
-    linear(
+    // The lid, seen from inside, with a well for each pod's stem.
+    tab(cr, [1.0, 0.0, 130.0, 47.0], 21.0, 19.0);
+    shade(
         cr,
-        [0.0, -10.0, 0.0, 10.0],
-        [0xaeb8c6, 0xffffff, 0xe1e6ed, 0xa8b0bc, 0x7a8495],
+        [0.0, 0.0, 0.0, 47.0],
+        &[(0.0, 0xf7f7f9), (0.5, 0xe9e9ed), (1.0, 0xd6d6db)],
     )?;
-    oval(cr, 10.8, 0.4, 3.7, 7.8)?;
-    linear(cr, [8.0, -6.0, 13.0, 5.0], [0xe9edf2, 0xffffff, 0xc9d0dc])?;
-    oval(cr, 11.6, 0.1, 2.2, 5.6)?;
-    linear(cr, [10.0, -6.0, 13.0, 6.0], [0x565c66, 0x939ca7, 0xcbd2dc])?;
-    cr.restore()?;
+    tab(cr, [6.0, 3.5, 120.0, 40.0], 18.0, 16.0);
+    shade(
+        cr,
+        [0.0, 3.0, 0.0, 44.0],
+        &[(0.0, 0xd3d3d8), (0.35, 0xe2e2e6), (1.0, 0xf1f1f4)],
+    )?;
+    for x in [10.0, 69.0] {
+        tab(cr, [x, 6.0, 53.0, 32.0], 15.0, 15.0);
+        shade(
+            cr,
+            [0.0, 6.0, 0.0, 38.0],
+            &[(0.0, 0xb4b4bb), (0.45, 0xcacad0), (1.0, 0xe6e6ea)],
+        )?;
+    }
 
-    // Stem and polished contact.
-    roundbox(cr, -14.0, -3.0, 11.8, 46.0, 5.6);
-    linear(
+    // The hinge between lid and body.
+    roundbox(cr, [37.0, 40.0, 58.0, 8.0], 2.0);
+    shade(
         cr,
-        [-14.0, 16.0, -2.2, 16.0],
-        [0x979fab, 0xe7ecf2, 0xffffff, 0xf5f7f9, 0xcbd3e0, 0x9da7b6],
+        [0.0, 40.0, 0.0, 48.0],
+        &[(0.0, 0xd9d9dd), (0.4, 0xa9a9b0), (1.0, 0x8e8e96)],
     )?;
-    cr.move_to(-13.8, 38.5);
-    cr.curve_to(-11.8, 40.0, -5.2, 40.0, -2.4, 38.5);
-    cr.curve_to(-3.0, 44.5, -13.2, 44.5, -13.8, 38.5);
-    linear(
-        cr,
-        [-14.0, 38.0, -2.0, 39.0],
-        [0x6a7481, 0xdde1e8, 0x8f97a5, 0xf2f5f9, 0x707987],
-    )?;
-    roundbox(cr, -12.0, 16.0, 2.0, 15.0, 0.95);
-    linear(cr, [-12.0, 22.0, -10.0, 22.0], [0xbdc6d2, 0xf5f8ff])?;
 
-    cr.move_to(-14.0, 20.0);
-    cr.curve_to(-13.0, 10.0, -20.0, 3.0, -14.0, -8.0);
-    cr.curve_to(-9.0, -18.0, 7.0, -17.0, 13.0, -8.0);
-    cr.curve_to(18.0, 0.0, 14.0, 10.0, 6.0, 13.0);
-    cr.curve_to(2.0, 14.0, -1.0, 14.0, -2.2, 20.0);
-    cr.close_path();
-    gradient(
+    // The body, darker toward its sides and its bottom edge.
+    let body = [0.0, 47.0, 132.0, 67.0];
+    tab(cr, body, 3.0, 35.0);
+    shade(
         cr,
-        &RadialGradient::new(-5.0, -10.0, 1.0, 0.0, 0.0, 22.0),
+        [0.0, 47.0, 0.0, 114.0],
         &[
-            (0xffffff, 1.0),
-            (0xfafbfd, 1.0),
-            (0xedf1f8, 1.0),
-            (0xccd3df, 1.0),
-            (0x969faf, 1.0),
+            (0.0, 0xfdfdfe),
+            (0.6, 0xf4f4f7),
+            (0.88, 0xe7e7ec),
+            (1.0, 0xd2d2d9),
         ],
     )?;
+    tab(cr, body, 3.0, 35.0);
+    let sides = LinearGradient::new(0.0, 0.0, 132.0, 0.0);
+    for (offset, alpha) in [
+        (0.0, 0.13),
+        (0.09, 0.02),
+        (0.5, 0.0),
+        (0.91, 0.02),
+        (1.0, 0.13),
+    ] {
+        sides.add_color_stop_rgba(offset, 0.35, 0.35, 0.42, alpha);
+    }
+    cr.set_source(&sides)?;
+    cr.fill()?;
+    // The rim's edge, and the shadow the lid leaves on it.
+    cr.rectangle(3.0, 47.0, 126.0, 1.2);
+    fill(cr, 0x9a9aa3, 0.45)?;
 
-    // Blend the housing into the stem.
+    cr.new_sub_path();
+    cr.arc(66.0, 64.0, 1.7, 0.0, TAU);
+    fill(cr, GREEN, 1.0)?;
+    cr.restore()
+}
+
+fn font(cr: &Context, size: f64, weight: FontWeight) {
+    cr.select_font_face(FONT, FontSlant::Normal, weight);
+    cr.set_font_size(size);
+}
+
+/// The name, made smaller where it would run into the close button.
+fn heading(cr: &Context, text: &str) -> Result<(), Error> {
+    const SIZE: f64 = 27.0;
+    const LIMIT: f64 = W - 130.0;
+    let text = text.split('\0').next().unwrap_or_default();
+    font(cr, SIZE, FontWeight::Bold);
+    let mut width = cr.text_extents(text)?.x_advance();
+    if width > LIMIT {
+        cr.set_font_size(SIZE * LIMIT / width);
+        width = LIMIT;
+    }
+    source(cr, TEXT, 1.0);
+    cr.move_to((W - width) / 2.0, 56.0);
+    cr.show_text(text)
+}
+
+/// A level and its battery side by side, centered on `x`. An unknown one is
+/// a dash alone.
+fn reading(cr: &Context, x: f64, level: Option<u8>) -> Result<(), Error> {
+    const WIDTH: f64 = 25.0;
+    const HEIGHT: f64 = 12.0;
+    const SPACE: f64 = 6.0;
+    const EDGE: f64 = 2.0;
+    font(cr, 15.0, FontWeight::Normal);
+    source(cr, SECONDARY, 1.0);
+    let text = level.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+    let width = cr.text_extents(&text)?.x_advance();
+    let Some(level) = level else {
+        cr.move_to(x - width / 2.0, LEVEL_Y);
+        return cr.show_text(&text);
+    };
+    let start = x - (width + SPACE + WIDTH + 2.6) / 2.0;
+    cr.move_to(start, LEVEL_Y);
+    cr.show_text(&text)?;
+
+    let (left, top) = ((start + width + SPACE).round(), LEVEL_Y - 11.0);
+    roundbox(cr, [left + 0.5, top + 0.5, WIDTH - 1.0, HEIGHT - 1.0], 3.6);
+    source(cr, SECONDARY, 0.6);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+    roundbox(cr, [left + WIDTH + 1.0, top + 4.0, 1.6, 4.0], 0.8);
+    fill(cr, SECONDARY, 0.6)?;
+    // Clipped to the full bar's shape, so a low level keeps its corners.
+    let full = WIDTH - 2.0 * EDGE;
     cr.save()?;
-    roundbox(cr, -14.0, 11.0, 11.8, 13.0, 0.1);
+    roundbox(
+        cr,
+        [left + EDGE, top + EDGE, full, HEIGHT - 2.0 * EDGE],
+        2.2,
+    );
     cr.clip();
-    cr.rectangle(-14.0, 10.0, 12.0, 15.0);
-    gradient(
-        cr,
-        &LinearGradient::new(-14.0, 14.0, -2.2, 14.0),
-        &[
-            (0x9ca9ba, 0.86),
-            (0xfdfefe, 0.48),
-            (0xf5f7fa, 0.44),
-            (0xa4aebe, 0.9),
-        ],
-    )?;
-    cr.restore()?;
-
-    cr.save()?;
-    cr.translate(-7.0, -4.0);
-    cr.rotate(-0.82);
-    roundbox(cr, -6.8, -2.9, 13.6, 5.8, 2.9);
-    linear(
-        cr,
-        [0.0, -3.0, 0.0, 3.0],
-        [0x68717b, 0x0b1016, 0x222937, 0x646b77],
-    )?;
-    roundbox(cr, -5.7, -1.95, 11.4, 3.9, 1.95);
-    fill(cr, 0x11141c, 1.0)?;
-    cr.restore()?;
-    oval(cr, 7.0, 5.0, 1.6, 2.0)?;
-    fill(cr, 0x242936, 1.0)?;
-    oval(cr, -0.2, -12.2, 5.6, 1.2)?;
-    fill(cr, 0xffffff, 0.8)?;
-    oval(cr, -8.0, 41.0, 1.9, 0.7)?;
-    fill(cr, 0x48505b, 1.0)?;
+    let length = full * f64::from(level.min(100)) / 100.0;
+    cr.rectangle(left + EDGE, top, length, HEIGHT);
+    fill(cr, if level > 20 { GREEN } else { RED }, 1.0)?;
     cr.restore()
+}
+
+/// The one level that stands for both pods, if one can: `Some(None)` when
+/// neither is known, `None` when each needs its own.
+fn shared(left: Option<u8>, right: Option<u8>) -> Option<Option<u8>> {
+    match (left, right) {
+        (Some(l), Some(r)) if l.abs_diff(r) <= TOGETHER => Some(Some(l.min(r))),
+        (None, None) => Some(None),
+        _ => None,
+    }
 }
 
 fn background(cr: &Context) -> Result<(), Error> {
-    for i in 1..=18 {
+    // A soft shadow, kept inside the window's padding.
+    let steps = super::PAD - 6;
+    for i in 1..=steps {
         let a = f64::from(i);
-        roundbox(
-            cr,
-            -a * 0.86,
-            4.0 - a * 0.72,
-            W + a * 1.72,
-            H + a * 1.6,
-            23.0 + a * 0.77,
-        );
-        fill(cr, 0x070910, 0.031 * (19.0 - a) / 18.0)?;
+        roundbox(cr, [-a, 5.0 - a, W + 2.0 * a, H + 2.0 * a], RADIUS + a);
+        fill(cr, 0x000000, 0.022 * (1.0 - a / f64::from(steps + 1)))?;
     }
-    roundbox(cr, 0.0, 0.0, W, H, 23.0);
-    cr.clip();
-    cr.rectangle(0.0, 0.0, W, H);
-    gradient(
-        cr,
-        &LinearGradient::new(48.0, -5.0, 126.0, 126.0),
-        &[(0x323943, 0.965), (0x22262d, 0.965), (0x181c22, 0.965)],
-    )?;
-    cr.rectangle(0.0, 0.0, W, H);
-    gradient(
-        cr,
-        &RadialGradient::new(43.0, 26.0, 2.0, 51.0, 49.0, 104.0),
-        &[(0x88c8ff, 0.21), (0x76adc8, 0.08), (0x64a3bd, 0.0)],
-    )?;
-
-    oval(cr, 55.0, 89.0, 41.0, 12.0)?;
-    cr.save()?;
-    cr.translate(54.0, 88.0);
-    cr.scale(1.0, 0.25);
-    gradient(
-        cr,
-        &RadialGradient::new(0.0, 0.0, 0.0, 0.0, 0.0, 41.0),
-        &[(0x000916, 0.5), (0x02050e, 0.0)],
-    )?;
-    cr.restore()?;
-    earbud(cr, 29.0, 43.0, 1.0, -15.0, 0.88)?;
-    earbud(cr, 78.0, 35.0, -1.0, 14.0, 0.92)
+    roundbox(cr, [0.0, 0.0, W, H], RADIUS);
+    fill(cr, 0xffffff, 1.0)
 }
 
-fn label(
-    cr: &Context,
-    x: f64,
-    y: f64,
-    text: &str,
-    size: f64,
-    weight: FontWeight,
-    color: u32,
-) -> Result<(), Error> {
-    cr.select_font_face("sans-serif", FontSlant::Normal, weight);
-    cr.set_font_size(size);
-    source(cr, color, 1.0);
-    cr.move_to(x, y);
-    cr.show_text(text.split_once('\0').map_or(text, |(prefix, _)| prefix))
-}
-
-fn batteries(cr: &Context, levels: [Option<u8>; 3]) -> Result<(), Error> {
-    let columns = [
-        (108.0, "Left", 66.0),
-        (184.0, "Right", 66.0),
-        (265.0, "Case", 71.0),
-    ];
-    for ((x, tag, width), value) in columns.into_iter().zip(levels) {
-        label(cr, x, 85.0, tag, 11.5, FontWeight::Normal, 0xb9c5d0)?;
-        let n = x + cr.text_extents(tag)?.x_advance() + 4.0;
-        let text = value.map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
-        let size = if value == Some(100) { 12.0 } else { 13.0 };
-        label(cr, n, 85.0, &text, size, FontWeight::Bold, 0xeff7fd)?;
-        roundbox(cr, x, 91.0, width, 2.7, 1.32);
-        fill(cr, 0xc2d3ed, 0.22)?;
-        if let Some(v) = value.filter(|&v| v > 0) {
-            let length = width * f64::from(v) / 100.0;
-            roundbox(cr, x, 91.0, length, 2.7, 1.32_f64.min(length / 2.0));
-            fill(cr, if v > 20 { 0x67e5ba } else { 0xffbb75 }, 1.0)?;
-        }
+fn close(cr: &Context, hover: bool) -> Result<(), Error> {
+    let (x, y) = (W - f64::from(CLOSE_INSET), f64::from(CLOSE_INSET));
+    cr.new_sub_path();
+    cr.arc(x, y, CLOSE_RADIUS, 0.0, TAU);
+    fill(cr, if hover { 0xdcdcdf } else { 0xeeeeef }, 1.0)?;
+    source(cr, 0x7f7f84, 1.0);
+    cr.set_line_width(2.3);
+    cr.set_line_cap(LineCap::Round);
+    for dx in [-1.0, 1.0] {
+        cr.move_to(x + dx * 4.6, y - 4.6);
+        cr.rel_line_to(-dx * 9.2, 9.2);
     }
-    Ok(())
+    cr.stroke()
 }
 
 fn card(
     cr: &Context,
     title: &str,
-    connected: bool,
-    levels: [Option<u8>; 3],
+    [left, right, in_case]: [Option<u8>; 3],
     hover: bool,
 ) -> Result<(), Error> {
     cr.translate(PAD, PAD);
-    cr.set_line_cap(LineCap::Round);
     background(cr)?;
-
-    cr.save()?;
-    cr.rectangle(106.0, 10.0, W - 145.0, 29.0);
-    cr.clip();
-    label(cr, 108.0, 33.0, title, 17.5, FontWeight::Bold, 0xfcfdff)?;
-    cr.restore()?;
-    let (status, dot) = if connected {
-        ("Connected", 0x71efc2)
+    heading(cr, title)?;
+    pod(cr, 0)?;
+    pod(cr, 1)?;
+    case(cr)?;
+    if let Some(level) = shared(left, right) {
+        reading(cr, PAIR_X, level)?;
     } else {
-        ("Case open", 0x8accff)
-    };
-    oval(cr, 112.0, 51.0, 3.35, 3.35)?;
-    fill(cr, dot, 1.0)?;
-    label(cr, 122.0, 55.0, status, 13.0, FontWeight::Normal, 0xd7e1ed)?;
-    batteries(cr, levels)?;
-
-    if hover {
-        oval(cr, W - 23.0, 23.0, 10.0, 10.0)?;
-        fill(cr, 0xf6f9ff, 0.13)?;
-        source(cr, 0xffffff, 0.9);
-        cr.set_line_width(1.4);
-        for dx in [-1.0, 1.0] {
-            cr.move_to(W - 23.0 + dx * 3.2, 19.8);
-            cr.rel_line_to(-dx * 6.4, 6.4);
-        }
-        cr.stroke()?;
+        reading(cr, POD_X[0], left)?;
+        reading(cr, POD_X[1], right)?;
     }
-
-    roundbox(cr, 0.65, 0.65, W - 1.3, H - 1.3, 22.5);
-    cr.set_line_width(1.2);
-    let border = LinearGradient::new(0.0, 0.0, 60.0, H);
-    border.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.28);
-    border.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.1);
-    cr.set_source(&border)?;
-    cr.stroke()
+    reading(cr, CASE_X, in_case)?;
+    close(cr, hover)
 }
 
-pub(super) fn draw(
-    cr: &Context,
-    title: &str,
-    connected: bool,
-    levels: [Option<u8>; 3],
-    hover: bool,
-) {
+pub(super) fn draw(cr: &Context, title: &str, levels: [Option<u8>; 3], hover: bool) {
     if let Err(error) = cr.save().and_then(|()| {
-        let result = card(cr, title, connected, levels, hover);
+        let result = card(cr, title, levels, hover);
         result.and(cr.restore())
     }) {
         tracing::warn!(%error, "Could not render AirPods popup");
@@ -308,44 +316,58 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gtk::cairo::{Format, ImageSurface};
 
-    fn render(connected: bool, left: Option<u8>, hover: bool) -> Vec<u32> {
-        let image = ImageSurface::create(Format::ARgb32, 398, 148).unwrap();
+    const MARGIN: usize = super::super::PAD as usize;
+    const STRIDE: usize = super::super::WIDTH as usize + 2 * MARGIN;
+
+    fn render(levels: [Option<u8>; 3]) -> Vec<u32> {
+        crate::ui::register_resources();
+        let height = super::super::HEIGHT + 2 * super::super::PAD;
+        let image = ImageSurface::create(Format::ARgb32, STRIDE as i32, height).unwrap();
         let cr = Context::new(&image).unwrap();
-        draw(
-            &cr,
-            "AirPods Pro 3",
-            connected,
-            [left, Some(100), Some(10)],
-            hover,
-        );
+        draw(&cr, "AirPods Pro 3", levels, false);
         cr.status().unwrap();
         drop(cr);
-        image
-            .take_data()
-            .unwrap()
-            .chunks_exact(4)
-            .map(|pixel| u32::from_ne_bytes(pixel.try_into().unwrap()))
-            .collect()
+        let data = image.take_data().unwrap();
+        let (pixels, _) = data.as_chunks::<4>();
+        pixels.iter().map(|p| u32::from_ne_bytes(*p)).collect()
+    }
+
+    /// Whether `color` is anywhere in the level row within `half` of `x`.
+    fn level_row_has(pixels: &[u32], x: f64, half: usize, color: u32) -> bool {
+        let (x, y) = (x as usize + MARGIN, LEVEL_Y as usize + MARGIN);
+        (y - 12..y + 4)
+            .any(|y| pixels[y * STRIDE + x - half..y * STRIDE + x + half].contains(&color))
     }
 
     #[test]
-    fn zero_and_unknown_have_different_labels_and_connection_keeps_the_bars() {
-        let unknown = render(false, None, false);
-        let zero = render(false, Some(0), false);
-        let connected = render(true, Some(0), true);
-        let labels = 91 * 398..108 * 398;
-        assert_ne!(unknown[labels.clone()], zero[labels]);
-        assert_eq!(unknown[110 * 398..], zero[110 * 398..]);
-        assert_eq!(zero[90 * 398..], connected[90 * 398..]);
+    fn close_levels_share_the_lower_reading_and_others_stay_apart() {
+        assert_eq!(shared(Some(86), Some(88)), Some(Some(86)));
+        assert_eq!(shared(Some(90), Some(80)), None);
+        assert_eq!(shared(Some(90), None), None);
+        assert_eq!(shared(None, None), Some(None));
+    }
 
-        let bars = &connected[112 * 398..];
-        assert_eq!(bars[267], 0xff67e5ba); // full right
-        assert_eq!(bars[288], 0xffffbb75); // low case
-        assert_ne!(bars[320], 0xffffbb75);
-        assert_eq!(zero[71 * 398 + 132], 0xff8accff);
-        assert_eq!(connected[71 * 398 + 132], 0xff71efc2);
-        assert_ne!(zero[43 * 398 + 355], connected[43 * 398 + 355]);
+    #[test]
+    fn a_low_level_is_red_and_an_unknown_one_has_no_battery() {
+        const ON: u32 = 0xff34c759;
+        const LOW: u32 = 0xffff3b30;
+        let pixels = render([Some(100), Some(10), None]);
+        assert!(level_row_has(&pixels, POD_X[0], 42, ON));
+        assert!(level_row_has(&pixels, POD_X[1], 42, LOW));
+        assert!(!level_row_has(&pixels, CASE_X, 42, ON));
+        assert!(!level_row_has(&pixels, CASE_X, 42, LOW));
+        assert_ne!(pixels, render([Some(100), Some(10), Some(0)]));
+    }
+
+    #[test]
+    fn the_artwork_is_on_a_white_card() {
+        let pixels = render([None; 3]);
+        let row = (ART_Y as usize + MARGIN) * STRIDE + MARGIN;
+        assert_eq!(pixels[row + 12], 0xffffffff);
+        for x in [POD_X[0], POD_X[1], CASE_X] {
+            let x = row + x as usize;
+            assert!(pixels[x - 30..x + 30].iter().any(|p| *p != 0xffffffff));
+        }
     }
 }

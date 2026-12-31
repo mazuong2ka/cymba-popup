@@ -192,8 +192,15 @@ This handles a worn pod's newer battery report arriving before its partner's
 lid signal. The GTK watch holds a single current opening with a start time
 that changes across a rapid close and reopen. A later pair can replace it.
 
+A card needs two live open reports for the same pair at distinct times
+at most four seconds apart. Both need the explicit lid bit and the
+[open-case status flag](../protocol/ble/proximity-pairing.md#byte-3-status-byte).
+A close or a conflicting open cancels the pending confirmation. A battery-only
+report cannot confirm it. The second report triggers the card immediately.
+Sparse advertisements or missing flags can therefore hide a real opening.
+
 A new BlueZ owner or an opening after sleep can re-arm the detector. For a
-missing close it also re-arms on the next explicit open after 180 seconds
+missing close it also re-arms on two fresh reports after 180 seconds
 without an explicit lid. This is a heuristic based on the [unchanged
 payload intervals](../protocol/ble/proximity-pairing.md#update-frequency).
 A shorter reopen may be missed and a longer silence with the lid open may

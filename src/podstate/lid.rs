@@ -23,11 +23,21 @@ pub(crate) struct Opening {
     pub started: Instant,
 }
 
+// Allow a second advertisement from either pod, even with sparse discovery.
+const CONFIRM: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lid {
+    Closed,
+    Pending,
+    Open,
+}
+
 struct Pair {
     latest: SystemTime,
     levels: [Option<u8>; 3],
     // A worn pod with no explicit lid must not extend this interval.
-    lid: Option<(SystemTime, bool)>,
+    lid: Option<(SystemTime, Lid)>,
 }
 
 #[derive(Default)]
@@ -47,6 +57,7 @@ impl Lids {
         mac: Address,
         signal: &Signal,
         state: &PodState,
+        pod_in_open_case: bool,
         slept: Option<SystemTime>,
         now: SystemTime,
     ) -> bool {
@@ -86,10 +97,36 @@ impl Lids {
             return false;
         }
         let levels = pair.levels;
-        let still_open = pair.lid.is_some_and(|(last, open)| {
-            open && slept.is_none_or(|s| last > s) && age(last, at).is_some_and(|d| d < REARM)
+        let previous = pair.lid.filter(|(last, _)| slept.is_none_or(|s| *last > s));
+        let still_open = previous.is_some_and(|(last, lid)| {
+            lid == Lid::Open && age(last, at).is_some_and(|d| d < REARM)
         });
-        if state.lid_open == Some(true) && !still_open {
+        let mut confirmed = false;
+        if let Some(open) = state.lid_open {
+            let lid = if !open {
+                if matches!(previous, Some((_, Lid::Pending))) {
+                    tracing::debug!(target: "case_popup", "close cancelled pending opening");
+                }
+                Lid::Closed
+            } else if still_open {
+                Lid::Open
+            } else if !pod_in_open_case {
+                // A lid bit without the independent open-case flag is ambiguous.
+                tracing::debug!(target: "case_popup", "open ignored: missing case flag");
+                Lid::Closed
+            } else if previous.is_some_and(|(last, lid)| {
+                lid == Lid::Pending && at > last && age(last, at).is_some_and(|d| d <= CONFIRM)
+            }) {
+                confirmed = true;
+                Lid::Open
+            } else {
+                tracing::debug!(target: "case_popup", "awaiting second open report");
+                Lid::Pending
+            };
+            pair.lid = Some((at, lid));
+        }
+        if confirmed {
+            tracing::debug!(target: "case_popup", "confirmed case opening");
             self.active = Some(Opening {
                 mac,
                 model,
@@ -105,9 +142,6 @@ impl Lids {
             } else {
                 opening.levels = levels;
             }
-        }
-        if let Some(open) = state.lid_open {
-            pair.lid = Some((at, open));
         }
         self.active != old
     }
@@ -140,26 +174,51 @@ mod tests {
 
     fn hear(lids: &mut Lids, mac: Address, ms: u64, lid: Option<bool>) -> bool {
         let event = signal(ms);
-        lids.observe(mac, &event, &reading(lid), None, event.received)
+        lids.observe(mac, &event, &reading(lid), true, None, event.received)
+    }
+
+    #[test]
+    fn isolated_duplicates_and_conflicting_reports_cannot_confirm() {
+        let mut lids = Lids::default();
+        for ms in [1, 1, 4002] {
+            assert!(!hear(&mut lids, ONE, ms, Some(true)));
+        }
+        let event = signal(4100);
+        assert!(!lids.observe(
+            ONE,
+            &event,
+            &reading(Some(true)),
+            false,
+            None,
+            event.received
+        ));
+        assert!(!hear(&mut lids, ONE, 4200, Some(true)));
+        assert!(!hear(&mut lids, ONE, 4300, Some(false)));
+        assert!(!hear(&mut lids, ONE, 4400, Some(true)));
+        assert!(lids.active.is_none());
+        assert!(hear(&mut lids, ONE, 8400, Some(true)));
     }
 
     #[test]
     fn closed_open_duplicate_and_rapid_reopen() {
         let mut lids = Lids::default();
         assert!(!hear(&mut lids, ONE, 0, Some(false)));
-        assert!(hear(&mut lids, ONE, 1, Some(true)));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
+        assert!(hear(&mut lids, ONE, 2, Some(true)));
         assert_eq!(lids.active.unwrap().levels, [None; 3]);
-        for ms in 2..60 {
+        for ms in 3..60 {
             assert!(!hear(&mut lids, ONE, ms, Some(true)));
         }
         assert!(hear(&mut lids, ONE, 60, Some(false)));
         assert!(lids.active.is_none());
+        assert!(!hear(&mut lids, ONE, 60, Some(true)));
         assert!(hear(&mut lids, ONE, 61, Some(true)));
         assert_eq!(lids.active.unwrap().received, signal(61).received);
         assert!(!lids.observe(
             ONE,
             &signal(58),
             &reading(Some(false)),
+            true,
             None,
             signal(62).received
         ));
@@ -169,6 +228,7 @@ mod tests {
     #[test]
     fn unknown_worn_pod_and_battery_changes_never_restart_the_card() {
         let mut lids = Lids::default();
+        assert!(!hear(&mut lids, ONE, 0, Some(true)));
         assert!(!hear(&mut lids, ONE, 1, None));
         assert!(hear(&mut lids, ONE, 2, Some(true)));
         let first = lids.active.unwrap();
@@ -177,12 +237,12 @@ mod tests {
         worn.left_battery = Some(0);
         worn.right_battery = Some(100);
         let event = signal(3);
-        assert!(lids.observe(ONE, &event, &worn, None, event.received));
+        assert!(lids.observe(ONE, &event, &worn, false, None, event.received));
         let next = lids.active.unwrap();
         assert_eq!(next.levels, [Some(0), Some(100), None]);
         assert_eq!(first.started, next.started);
         worn.lid_open = Some(true);
-        assert!(!lids.observe(ONE, &signal(4), &worn, None, signal(4).received));
+        assert!(!lids.observe(ONE, &signal(4), &worn, false, None, signal(4).received));
     }
 
     #[test]
@@ -191,57 +251,72 @@ mod tests {
         let mut state = reading(Some(true));
         let event = signal(5000);
         state.restored = true;
-        assert!(!lids.observe(ONE, &event, &state, None, event.received));
+        assert!(!lids.observe(ONE, &event, &state, true, None, event.received));
         state.restored = false;
         for ms in [4999, 8000] {
-            assert!(!lids.observe(ONE, &event, &state, None, signal(ms).received));
+            assert!(!lids.observe(ONE, &event, &state, true, None, signal(ms).received));
         }
-        assert!(!lids.observe(ONE, &event, &state, Some(event.received), event.received));
+        assert!(!lids.observe(
+            ONE,
+            &event,
+            &state,
+            true,
+            Some(event.received),
+            event.received
+        ));
         assert!(lids.active.is_none());
     }
 
     #[test]
-    fn resume_bluez_restart_and_silence_rearm_on_the_next_live_open_only() {
+    fn resume_bluez_restart_and_silence_require_fresh_confirmation() {
         let mut lids = Lids::default();
-        assert!(hear(&mut lids, ONE, 1, Some(true)));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
+        assert!(hear(&mut lids, ONE, 2, Some(true)));
         assert!(!hear(&mut lids, ONE, 163001, Some(true)));
-        assert!(hear(&mut lids, ONE, 344000, Some(true)));
+        assert!(!hear(&mut lids, ONE, 344000, Some(true)));
+        assert!(hear(&mut lids, ONE, 344001, Some(true)));
         let event = signal(345000);
         let open = reading(Some(true));
-        assert!(lids.observe(
-            ONE,
-            &event,
-            &open,
-            Some(signal(344500).received),
-            event.received
-        ));
-        let mut restart = signal(345001);
+        let sleep = Some(signal(344500).received);
+        assert!(!lids.observe(ONE, &event, &open, true, sleep, event.received));
+        let next = signal(345001);
+        assert!(lids.observe(ONE, &next, &open, true, sleep, next.received));
+        let mut restart = signal(345002);
         restart.owner = ":1.43".into();
-        assert!(lids.observe(ONE, &restart, &open, None, restart.received));
-        assert!(!lids.observe(ONE, &restart, &open, None, restart.received));
+        assert!(lids.observe(ONE, &restart, &open, true, None, restart.received));
+        assert!(lids.active.is_none());
+        assert!(!lids.observe(ONE, &restart, &open, true, None, restart.received));
+        restart.received = signal(345003).received;
+        assert!(lids.observe(ONE, &restart, &open, true, None, restart.received));
+        assert!(lids.active.is_some());
     }
 
     #[test]
     fn worn_pod_without_lid_does_not_prevent_rearm_after_missed_close() {
         let mut lids = Lids::default();
-        assert!(hear(&mut lids, ONE, 1, Some(true)));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
+        assert!(hear(&mut lids, ONE, 2, Some(true)));
         for t in (5000..=185000).step_by(5000) {
             assert!(!hear(&mut lids, ONE, t, None));
         }
-        assert!(hear(&mut lids, ONE, 185001, Some(true)));
+        assert!(!hear(&mut lids, ONE, 185001, Some(true)));
+        assert!(hear(&mut lids, ONE, 185002, Some(true)));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
         assert!(hear(&mut lids, ONE, 2, Some(true)), "clock set back");
     }
 
     #[test]
-    fn later_packet_from_worn_earbud_keeps_the_only_lid_report_from_its_partner() {
+    fn later_packet_from_worn_earbud_keeps_its_partners_lid_confirmation() {
         let mut lids = Lids::default();
         let mut worn = reading(None);
         worn.left_battery = Some(73);
-        assert!(!lids.observe(ONE, &signal(3), &worn, None, signal(4).received));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
+        assert!(!lids.observe(ONE, &signal(3), &worn, false, None, signal(4).received));
         assert!(lids.observe(
             ONE,
             &signal(2),
             &reading(Some(true)),
+            true,
             None,
             signal(5).received
         ));
@@ -253,12 +328,15 @@ mod tests {
     #[test]
     fn latest_opening_owns_the_corner_but_each_pair_rearms_separately() {
         let mut lids = Lids::default();
-        assert!(hear(&mut lids, ONE, 1, Some(true)));
+        assert!(!hear(&mut lids, ONE, 1, Some(true)));
+        assert!(hear(&mut lids, ONE, 2, Some(true)));
+        assert!(!hear(&mut lids, TWO, 1, Some(true)));
         assert!(hear(&mut lids, TWO, 2, Some(true)));
         assert!(!hear(&mut lids, ONE, 3, Some(true)));
         assert!(!hear(&mut lids, ONE, 4, Some(false)));
         assert_eq!(lids.active.unwrap().mac, TWO);
-        assert!(hear(&mut lids, ONE, 5, Some(true)));
+        assert!(!hear(&mut lids, ONE, 5, Some(true)));
+        assert!(hear(&mut lids, ONE, 6, Some(true)));
         assert_eq!(lids.active.unwrap().mac, ONE);
     }
 }

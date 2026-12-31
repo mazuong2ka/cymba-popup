@@ -229,13 +229,15 @@ fn show(cr: &Context, layout: &Layout, x: f64, baseline: f64) {
 fn heading(cr: &Context, text: &str) -> Result<(), Error> {
     const SIZE: f64 = 28.0;
     let text = text.split('\0').next().unwrap_or_default();
-    let (mut layout, mut width) = line(cr, text, SIZE, SIZE, Weight::Semibold)?;
-    if width > TITLE_LIMIT {
-        (layout, width) = line(cr, text, SIZE * TITLE_LIMIT / width, SIZE, Weight::Semibold)?;
-    }
+    let (layout, width) = line(cr, text, SIZE, SIZE, Weight::Semibold)?;
+    // Scale the measured layout itself. A second font size can change glyph spacing.
+    let scale = TITLE_LIMIT / width.max(TITLE_LIMIT);
+    cr.save()?;
+    cr.translate(W / 2.0, 56.0);
+    cr.scale(scale, scale);
     source(cr, TEXT, 1.0);
-    show(cr, &layout, (W - width) / 2.0, 56.0);
-    Ok(())
+    show(cr, &layout, -width / 2.0, 0.0);
+    cr.restore()
 }
 
 /// A level and its battery side by side, centered on `x`. An unknown one is
